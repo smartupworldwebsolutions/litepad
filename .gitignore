@@ -9,3 +9,5 @@ installer_output/
 *.spec
 litepad_brain.json
 keybindings.json
+
+session.json
