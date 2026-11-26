@@ -1,0 +1,9 @@
+{
+  "font_size": 10,
+  "tab_width": 4,
+  "use_spaces": true,
+  "word_wrap": false,
+  "show_line_numbers": true,
+  "indent_guides": true,
+  "show_minimap": false
+}

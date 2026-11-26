@@ -1,0 +1,1603 @@
+import json
+import os
+import re
+import sys
+from PyQt6.QtCore import Qt, QTimer, QEasingCurve, QVariantAnimation
+from PyQt6.QtGui import QAction, QColor, QKeySequence
+from PyQt6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QSplitter,
+    QStatusBar,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+from PyQt6.Qsci import QsciScintilla
+
+from neural_engine import NeuralCodeBrain, tokenize_code
+from linter import check_errors
+from formatter import format_code
+from plugin_loader import load_plugins
+from theme_monokai import SUPPORTED_LANGUAGES, build_monokai_lexer, detect_language_from_content, get_editor_font
+from buffer_index import ProjectIndexer, fuzzy_score
+from sidebar_widget import SidebarWidget
+from settings_dialog import PreferencesDialog
+from minimap import CodeMinimap
+from git_gutter import compute_git_diff_markers
+from project_search import ProjectSearchPanel
+from image_editor import ImageEditorContainer, is_image_file
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+KEYBINDINGS_FILE = os.path.join(BASE_DIR, "keybindings.json")
+SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
+SESSION_FILE = os.path.join(BASE_DIR, "session.json")
+PACKAGES_DIR = os.path.join(BASE_DIR, "Packages")
+
+SCI_SETMARGINLEFT = 2155
+SCI_SETMARGINRIGHT = 2157
+SCI_SETMULTIPLESELECTION = 2563
+SCI_SETADDITIONALSELECTIONTYPING = 2565
+SCI_SETMULTIPASTE = 2614
+SCI_GETSELECTIONS = 2570
+SCI_GETSELECTIONNEND = 2580
+SCI_ADDSELECTION = 2573
+
+FILE_FILTERS = (
+    "All Files (*.*);;"
+    "PHP Files (*.php);;"
+    "HTML Files (*.html *.htm);;"
+    "CSS Files (*.css);;"
+    "JavaScript / TypeScript (*.js *.ts *.jsx *.tsx);;"
+    "Python Files (*.py);;"
+    "JSON Files (*.json);;"
+    "SQL Files (*.sql);;"
+    "XML Files (*.xml);;"
+    "Markdown Files (*.md);;"
+    "YAML Files (*.yml *.yaml);;"
+    "C / C++ / C# / Java (*.c *.cpp *.h *.cs *.java);;"
+    "Plain Text (*.txt)"
+)
+
+DEFAULT_SETTINGS = {
+    "font_size": 10,
+    "tab_width": 4,
+    "use_spaces": True,
+    "word_wrap": False,
+    "show_line_numbers": True,
+    "indent_guides": True,
+    "show_minimap": True,
+}
+
+DEFAULT_HOTKEYS = {
+    "new_file": "Ctrl+N",
+    "open_file": "Ctrl+O",
+    "open_folder": "Ctrl+Shift+O",
+    "reopen_closed": "Ctrl+Shift+T",
+    "save_file": "Ctrl+S",
+    "save_as": "Ctrl+Alt+S",
+    "close_tab": "Ctrl+W",
+    "undo": "Ctrl+Z",
+    "redo": "Ctrl+Shift+Z",
+    "duplicate_line": "Ctrl+D",
+    "delete_line": "Ctrl+Shift+K",
+    "move_line_up": "Ctrl+Shift+Up",
+    "move_line_down": "Ctrl+Shift+Down",
+    "select_line": "Ctrl+L",
+    "join_lines": "Ctrl+J",
+    "toggle_comment": "Ctrl+/",
+    "toggle_block_comment": "Ctrl+Shift+/",
+    "format_code": "Ctrl+Alt+F",
+    "find_replace": "Ctrl+F",
+    "find_in_files": "Ctrl+Shift+F",
+    "select_next": "Alt+D",
+    "neural_complete": "Ctrl+Space",
+    "goto_anything": "Ctrl+P",
+    "goto_symbol": "Ctrl+R",
+    "goto_definition": "F12",
+    "command_palette": "Ctrl+Shift+P",
+    "toggle_sidebar": "Ctrl+Shift+S",
+    "toggle_minimap": "Ctrl+M",
+    "toggle_wrap": "Alt+Z",
+    "toggle_fullscreen": "F11",
+    "toggle_errors": "Ctrl+Shift+E",
+    "layout_single": "Alt+Shift+1",
+    "layout_cols_2": "Alt+Shift+2",
+    "layout_cols_3": "Alt+Shift+3",
+    "layout_grid_4": "Alt+Shift+5",
+}
+
+
+class QuickPalette(QDialog):
+    """Unified Sublime Ctrl+P palette supporting file:line and @symbol operators."""
+
+    def __init__(self, title, placeholder, items, on_select, symbols_provider=None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(580, 390)
+        self.items = items
+        self.on_select = on_select
+        self.symbols_provider = symbols_provider
+        layout = QVBoxLayout(self)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText(placeholder)
+        self.list_widget = QListWidget()
+        layout.addWidget(self.search)
+        layout.addWidget(self.list_widget)
+        self.search.textChanged.connect(self.filter_items)
+        self.search.returnPressed.connect(self.run_current)
+        self.list_widget.itemActivated.connect(self.run_item)
+        self.filter_items("")
+
+    def filter_items(self, text):
+        self.list_widget.clear()
+        raw = text.strip()
+
+        # @symbol mode inside current file
+        if raw.startswith("@") and self.symbols_provider:
+            sym_q = raw[1:]
+            for name, ln in self.symbols_provider():
+                sc = fuzzy_score(sym_q, name)
+                if sc > 0:
+                    item = QListWidgetItem(f"@{name}   (Line {ln})")
+                    item.setData(Qt.ItemDataRole.UserRole, ("__CURRENT_LINE__", ln))
+                    self.list_widget.addItem(item)
+            if self.list_widget.count() > 0:
+                self.list_widget.setCurrentRow(0)
+            return
+
+        # :line mode inside current file
+        if raw.startswith(":") and raw[1:].isdigit():
+            ln = int(raw[1:])
+            item = QListWidgetItem(f"Jump to Line {ln}")
+            item.setData(Qt.ItemDataRole.UserRole, ("__CURRENT_LINE__", ln))
+            self.list_widget.addItem(item)
+            self.list_widget.setCurrentRow(0)
+            return
+
+        # file:line operator
+        line_override = None
+        file_q = raw
+        if ":" in raw:
+            parts = raw.rsplit(":", 1)
+            if parts[1].isdigit():
+                file_q = parts[0]
+                line_override = int(parts[1])
+
+        scored = []
+        for label, payload in self.items:
+            sc = fuzzy_score(file_q, label)
+            if sc > 0:
+                scored.append((sc, label, payload))
+        scored.sort(key=lambda x: -x[0])
+        for _, label, payload in scored[:60]:
+            disp = f"{label}:{line_override}" if line_override else label
+            item = QListWidgetItem(disp)
+            item.setData(Qt.ItemDataRole.UserRole, (payload, line_override))
+            self.list_widget.addItem(item)
+        if self.list_widget.count() > 0:
+            self.list_widget.setCurrentRow(0)
+
+    def run_current(self):
+        item = self.list_widget.currentItem()
+        if item:
+            self.run_item(item)
+
+    def run_item(self, item):
+        data = item.data(Qt.ItemDataRole.UserRole)
+        self.accept()
+        if self.on_select:
+            self.on_select(data)
+
+
+
+def fix_monokai_php_styles(editor):
+    try:
+        from theme_monokai import fix_monokai_php_styles as _impl
+        if _impl is not fix_monokai_php_styles:
+            _impl(editor)
+            return
+    except Exception:
+        pass
+    lex = editor.lexer()
+    for st in (126, 127):
+        if lex is not None:
+            lex.setPaper(editor.paper(), st)
+        editor.SendScintilla(2052, st, 0x222827)
+        editor.SendScintilla(2051, st, 0x1F97FD)
+
+
+class CodeEditor(QsciScintilla):
+    ERROR_INDICATOR = 8
+    MARKER_GIT_ADDED = 1
+    MARKER_GIT_MODIFIED = 2
+    MARKER_GIT_DELETED = 3
+
+    def __init__(self, neural_brain, file_path=None):
+        super().__init__()
+        self.neural = neural_brain
+        self.file_path = file_path
+        self.current_lang = "plain"
+        self.manual_lang = None
+        self.setup_editor()
+        if file_path:
+            self.load_file(file_path)
+
+    def setup_editor(self):
+        font = get_editor_font(10)
+        self.setFont(font)
+
+        bg = QColor("#272822")
+        fg = QColor("#F8F8F2")
+        gutter_bg = QColor("#272822")
+        gutter_fg = QColor("#8F908A")
+
+        self.setPaper(bg)
+        self.setColor(fg)
+        self.setCaretForegroundColor(QColor("#F8F8F0"))
+        self.setCaretLineVisible(True)
+        self.setCaretLineBackgroundColor(QColor("#3E3D32"))
+        self.setSelectionBackgroundColor(QColor("#49483E"))
+        self.resetSelectionForegroundColor()
+        self.SendScintilla(2478, 110)
+        self.SendScintilla(2052, 126, int("272822", 16))
+        self.SendScintilla(2051, 126, int("FD971F", 16))
+
+        self.setIndentationsUseTabs(False)
+        self.setTabWidth(4)
+        self.setAutoIndent(True)
+        self.setIndentationGuides(True)
+        self.setIndentationGuidesForegroundColor(QColor("#49483E"))
+        self.setIndentationGuidesBackgroundColor(bg)
+        self.setBraceMatching(QsciScintilla.BraceMatch.SloppyBraceMatch)
+        self.setMatchedBraceBackgroundColor(QColor("#49483E"))
+        self.setMatchedBraceForegroundColor(QColor("#A6E22E"))
+        self.setUtf8(True)
+
+        # Margin 0: Line Numbers | Margin 1: Git Diff Gutter | Margin 2: Code Folding
+        self.setMarginType(0, QsciScintilla.MarginType.NumberMargin)
+        self.setMarginsFont(font)
+        self.setMarginsBackgroundColor(gutter_bg)
+        self.setMarginsForegroundColor(gutter_fg)
+
+        self.setMarginType(1, QsciScintilla.MarginType.SymbolMargin)
+        self.setMarginWidth(1, 5)
+        self.markerDefine(QsciScintilla.MarkerSymbol.LeftRectangle, self.MARKER_GIT_ADDED)
+        self.setMarkerBackgroundColor(QColor("#A6E22E"), self.MARKER_GIT_ADDED)
+        self.setMarkerForegroundColor(QColor("#A6E22E"), self.MARKER_GIT_ADDED)
+
+        self.markerDefine(QsciScintilla.MarkerSymbol.LeftRectangle, self.MARKER_GIT_MODIFIED)
+        self.setMarkerBackgroundColor(QColor("#66D9EF"), self.MARKER_GIT_MODIFIED)
+        self.setMarkerForegroundColor(QColor("#66D9EF"), self.MARKER_GIT_MODIFIED)
+
+        self.markerDefine(QsciScintilla.MarkerSymbol.Underline, self.MARKER_GIT_DELETED)
+        self.setMarkerBackgroundColor(QColor("#F92672"), self.MARKER_GIT_DELETED)
+        self.setMarkerForegroundColor(QColor("#F92672"), self.MARKER_GIT_DELETED)
+
+        self.setMarginMarkerMask(
+            1,
+            (1 << self.MARKER_GIT_ADDED)
+            | (1 << self.MARKER_GIT_MODIFIED)
+            | (1 << self.MARKER_GIT_DELETED),
+        )
+
+        self.setFolding(QsciScintilla.FoldStyle.PlainFoldStyle, 2)
+        self.setMarginWidth(2, 10)
+        self.setFoldMarginColors(gutter_bg, gutter_bg)
+        self.SendScintilla(SCI_SETMARGINLEFT, 0, 6)
+        self.SendScintilla(SCI_SETMARGINRIGHT, 0, 6)
+        self.update_line_number_width()
+        self.linesChanged.connect(self.update_line_number_width)
+
+        self.SendScintilla(SCI_SETMULTIPLESELECTION, 1)
+        self.SendScintilla(SCI_SETADDITIONALSELECTIONTYPING, 1)
+        self.SendScintilla(SCI_SETMULTIPASTE, 1)
+
+        cmds = self.standardCommands()
+        for combo in (
+            int(Qt.KeyboardModifier.ControlModifier.value) | int(Qt.Key.Key_D.value),
+            int(Qt.KeyboardModifier.ControlModifier.value) | int(Qt.Key.Key_Z.value),
+            int(Qt.KeyboardModifier.ControlModifier.value) | int(Qt.KeyboardModifier.ShiftModifier.value) | int(Qt.Key.Key_Z.value),
+        ):
+            cmd = cmds.boundTo(combo)
+            if cmd:
+                cmd.setKey(0)
+
+        self.indicatorDefine(
+            QsciScintilla.IndicatorStyle.SquiggleIndicator, self.ERROR_INDICATOR
+        )
+        self.setIndicatorForegroundColor(QColor("#F92672"), self.ERROR_INDICATOR)
+        for ind in range(8):
+            self.setIndicatorForegroundColor(QColor("#75715E"), ind)
+            self.setIndicatorOutlineColor(QColor("#75715E"), ind)
+
+    def refresh_git_gutter(self):
+        self.markerDeleteAll(self.MARKER_GIT_ADDED)
+        self.markerDeleteAll(self.MARKER_GIT_MODIFIED)
+        self.markerDeleteAll(self.MARKER_GIT_DELETED)
+        if not self.file_path:
+            return
+        markers = compute_git_diff_markers(self.file_path)
+        for ln, kind in markers.items():
+            idx = max(0, min(ln - 1, self.lines() - 1))
+            if kind == "added":
+                self.markerAdd(idx, self.MARKER_GIT_ADDED)
+            elif kind == "modified":
+                self.markerAdd(idx, self.MARKER_GIT_MODIFIED)
+            elif kind == "deleted":
+                self.markerAdd(idx, self.MARKER_GIT_DELETED)
+
+    def update_line_number_width(self):
+        digits = max(3, len(str(max(1, self.lines()))))
+        self.setMarginWidth(0, "0" * (digits + 1) + " ")
+
+    def set_language_manual(self, lang):
+        self.manual_lang = lang
+        self.current_lang = lang
+        self.setLexer(build_monokai_lexer(lang, self))
+        fix_monokai_php_styles(self)
+
+    def auto_detect_and_style(self):
+        if self.manual_lang:
+            return self.manual_lang
+        detected = detect_language_from_content(self.text(), self.file_path)
+        if detected != self.current_lang:
+            self.current_lang = detected
+            self.setLexer(build_monokai_lexer(detected, self))
+        fix_monokai_php_styles(self)
+        return self.current_lang
+
+    def duplicate_line(self):
+        self.beginUndoAction()
+        if self.hasSelectedText():
+            l1, c1, l2, c2 = self.getSelection()
+            sel = self.selectedText()
+            self.setCursorPosition(l2, c2)
+            self.insert(sel)
+            self.setSelection(
+                l2,
+                c2,
+                l2 + sel.count("\n"),
+                len(sel.rsplit("\n", 1)[-1]) if "\n" in sel else c2 + len(sel),
+            )
+        else:
+            line, col = self.getCursorPosition()
+            line_txt = self.text(line)
+            if not line_txt.endswith("\n"):
+                self.setCursorPosition(line, len(line_txt))
+                self.insert("\n" + line_txt)
+            else:
+                self.insertAt(line_txt, line + 1, 0)
+            self.setCursorPosition(line + 1, col)
+        self.endUndoAction()
+
+    def delete_line(self):
+        self.beginUndoAction()
+        if self.hasSelectedText():
+            l1, _, l2, _ = self.getSelection()
+        else:
+            l1, _ = self.getCursorPosition()
+            l2 = l1
+        end_line = min(self.lines() - 1, l2)
+        end_col = len(self.text(end_line))
+        if end_line == self.lines() - 1 and l1 > 0:
+            prev_len = len(self.text(l1 - 1).rstrip("\r\n"))
+            self.setSelection(l1 - 1, prev_len, end_line, end_col)
+        else:
+            self.setSelection(l1, 0, end_line, end_col)
+        self.removeSelectedText()
+        self.endUndoAction()
+
+    def move_line(self, direction):
+        line, col = self.getCursorPosition()
+        target = line + direction
+        if target < 0 or target >= self.lines():
+            return
+        self.beginUndoAction()
+        curr_txt = self.text(line).rstrip("\r\n")
+        targ_txt = self.text(target).rstrip("\r\n")
+        self.setSelection(line, 0, line, len(curr_txt))
+        self.replaceSelectedText(targ_txt)
+        self.setSelection(target, 0, target, len(targ_txt))
+        self.replaceSelectedText(curr_txt)
+        self.setCursorPosition(target, min(col, len(curr_txt)))
+        self.endUndoAction()
+
+    def select_current_line(self):
+        if self.hasSelectedText():
+            l1, _, l2, _ = self.getSelection()
+            next_l = min(self.lines() - 1, l2 + 1)
+            self.setSelection(l1, 0, next_l, len(self.text(next_l)))
+        else:
+            line, _ = self.getCursorPosition()
+            self.setSelection(line, 0, line, len(self.text(line)))
+
+    def join_lines(self):
+        if self.hasSelectedText():
+            l1, _, l2, _ = self.getSelection()
+        else:
+            l1, _ = self.getCursorPosition()
+            l2 = min(self.lines() - 1, l1 + 1)
+        if l2 <= l1:
+            return
+        self.beginUndoAction()
+        joined = " ".join(self.text(i).strip() for i in range(l1, l2 + 1))
+        self.setSelection(l1, 0, l2, len(self.text(l2).rstrip("\r\n")))
+        self.replaceSelectedText(joined)
+        self.endUndoAction()
+
+    def toggle_comment(self):
+        lang = self.auto_detect_and_style()
+        line_tokens = {
+            "python": "#", "yaml": "#", "sql": "--",
+            "php": "//", "javascript": "//", "css": "//", "cpp": "//", "plain": "//"
+        }
+        if self.hasSelectedText():
+            l1, _, l2, c2 = self.getSelection()
+            if c2 == 0 and l2 > l1:
+                l2 -= 1
+        else:
+            l1, _ = self.getCursorPosition()
+            l2 = l1
+
+        self.beginUndoAction()
+        if lang in ("html", "xml"):
+            for ln in range(l1, l2 + 1):
+                raw = self.text(ln).rstrip("\r\n")
+                stripped = raw.strip()
+                if not stripped:
+                    continue
+                indent = raw[: len(raw) - len(raw.lstrip())]
+                if stripped.startswith("<!--") and stripped.endswith("-->"):
+                    unwrapped = stripped[4:-3].strip()
+                    self.setSelection(ln, 0, ln, len(raw))
+                    self.replaceSelectedText(indent + unwrapped)
+                else:
+                    self.setSelection(ln, 0, ln, len(raw))
+                    self.replaceSelectedText(f"{indent}<!-- {stripped} -->")
+            self.endUndoAction()
+            return
+
+        tok = line_tokens.get(lang, "//")
+        non_empty = [self.text(ln).strip() for ln in range(l1, l2 + 1) if self.text(ln).strip()]
+        all_commented = bool(non_empty) and all(t.startswith(tok) for t in non_empty)
+
+        for ln in range(l1, l2 + 1):
+            raw = self.text(ln).rstrip("\r\n")
+            if not raw.strip():
+                continue
+            indent = raw[: len(raw) - len(raw.lstrip())]
+            body = raw[len(indent) :]
+            if all_commented:
+                new_body = body[len(tok) + 1 :] if body.startswith(tok + " ") else body[len(tok) :]
+            else:
+                new_body = f"{tok} {body}"
+            self.setSelection(ln, 0, ln, len(raw))
+            self.replaceSelectedText(indent + new_body)
+        self.endUndoAction()
+
+    def toggle_block_comment(self):
+        lang = self.auto_detect_and_style()
+        if lang in ("html", "xml"):
+            open_tok, close_tok = "<!-- ", " -->"
+        elif lang == "python":
+            open_tok, close_tok = '"""\n', '\n"""'
+        else:
+            open_tok, close_tok = "/* ", " */"
+
+        self.beginUndoAction()
+        if self.hasSelectedText():
+            sel = self.selectedText()
+            st = sel.strip()
+            if st.startswith(open_tok.strip()) and st.endswith(close_tok.strip()):
+                inner = st[len(open_tok.strip()) : -len(close_tok.strip())].strip()
+                self.replaceSelectedText(inner)
+            else:
+                self.replaceSelectedText(f"{open_tok}{sel}{close_tok}")
+        else:
+            line, col = self.getCursorPosition()
+            self.insert(f"{open_tok}{close_tok}")
+            self.setCursorPosition(line, col + len(open_tok))
+        self.endUndoAction()
+
+    def select_next_occurrence(self):
+        text_bytes = self.text().encode("utf-8")
+        if not self.hasSelectedText():
+            line, col = self.getCursorPosition()
+            word = self.wordAtLineIndex(line, col)
+            if not word:
+                return
+            line_str = self.text(line)
+            start = line_str.rfind(word, 0, col + len(word))
+            if start != -1:
+                self.setSelection(line, start, line, start + len(word))
+            return
+
+        sel_text = self.selectedText().encode("utf-8")
+        if not sel_text:
+            return
+        count = self.SendScintilla(SCI_GETSELECTIONS)
+        last_end = max(self.SendScintilla(SCI_GETSELECTIONNEND, i) for i in range(count))
+        next_pos = text_bytes.find(sel_text, last_end)
+        if next_pos == -1:
+            next_pos = text_bytes.find(sel_text, 0)
+        if next_pos != -1:
+            self.SendScintilla(SCI_ADDSELECTION, next_pos + len(sel_text), next_pos)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Backtab or (
+            event.key() == Qt.Key.Key_Tab and (event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        ):
+            if self.try_expand_snippet():
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    def try_expand_snippet(self):
+        line, col = self.getCursorPosition()
+        line_text = self.text(line)
+        before = line_text[:col]
+        match = re.search(r"([A-Za-z0-9_]+)$", before)
+        if not match:
+            return False
+        trigger = match.group(1)
+        lang = self.auto_detect_and_style()
+        template = self.neural.expand_snippet(
+            trigger, lang, text=self.text(), file_path=self.file_path
+        )
+        if not template:
+            return False
+
+        indent_match = re.match(r"^(\s*)", line_text)
+        base_indent = indent_match.group(1) if indent_match else ""
+        indented_lines = []
+        for idx_l, raw_l in enumerate(template.split("\n")):
+            indented_lines.append(raw_l if idx_l == 0 else (base_indent + raw_l))
+        expanded = "\n".join(indented_lines)
+
+        marker = "$1" if "$1" in expanded else ("$0" if "$0" in expanded else None)
+        cursor_offset = expanded.find(marker) if marker else len(expanded)
+        clean_text = expanded.replace("$1", "").replace("$2", "").replace("$3", "").replace("$4", "").replace("$0", "")
+
+        start_col = col - len(trigger)
+        self.setSelection(line, start_col, line, col)
+        self.replaceSelectedText(clean_text)
+
+        prefix_part = clean_text[:cursor_offset]
+        added_lines = prefix_part.count("\n")
+        if added_lines == 0:
+            target_line = line
+            target_col = start_col + len(prefix_part)
+        else:
+            target_line = line + added_lines
+            target_col = len(prefix_part.rsplit("\n", 1)[-1])
+        self.setCursorPosition(target_line, target_col)
+        self.auto_detect_and_style()
+        return True
+
+    def trigger_neural_complete(self):
+        line, col = self.getCursorPosition()
+        line_text = self.text(line)[:col]
+        match = re.search(r"([A-Za-z0-9_<$\.@\-]+)$", line_text)
+        prefix = match.group(1) if match else ""
+        before_prefix = line_text[: max(0, col - len(prefix))]
+        ctx_tokens = tokenize_code(before_prefix)[-2:]
+        lang = self.current_lang if self.current_lang != "plain" else "python"
+        full_text = self.text()
+        doc_tokens = set(tokenize_code(full_text))
+        suggestions = self.neural.predict_next(
+            lang, ctx_tokens, prefix, doc_tokens, doc_text=full_text, file_path=self.file_path
+        )
+        if suggestions:
+            self.showUserList(1, suggestions)
+
+    def clear_error_highlights(self):
+        self.clearIndicatorRange(
+            0, 0, max(0, self.lines() - 1), 1000, self.ERROR_INDICATOR
+        )
+
+    def highlight_errors(self, errors):
+        self.clear_error_highlights()
+        for line_no, _ in errors:
+            idx = max(0, min(line_no - 1, self.lines() - 1))
+            line_len = max(1, len(self.text(idx)))
+            self.fillIndicatorRange(idx, 0, idx, line_len, self.ERROR_INDICATOR)
+
+    def load_file(self, path):
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            self.setText(f.read())
+        self.file_path = path
+        self.manual_lang = None
+        self.setModified(False)
+        self.auto_detect_and_style()
+        self.update_line_number_width()
+        self.refresh_git_gutter()
+
+    def save_file(self, path=None):
+        target = path or self.file_path
+        if not target:
+            return False
+        try:
+            with open(target, "w", encoding="utf-8") as f:
+                f.write(self.text())
+        except (PermissionError, OSError) as e:
+            QMessageBox.warning(self, "Save Failed", f"Cannot write to file:\n{target}\n\n{e}")
+            return False
+        self.file_path = target
+        self.setModified(False)
+        self.auto_detect_and_style()
+        self.refresh_git_gutter()
+        return True
+
+
+class EditorTabContainer(QWidget):
+    """Wraps CodeEditor + interactive right-side CodeMinimap inside each tab."""
+
+    def __init__(self, neural_brain, file_path=None, show_minimap=True):
+        super().__init__()
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self.editor = CodeEditor(neural_brain, file_path)
+        self.minimap = CodeMinimap(self.editor, self)
+        self.minimap.setVisible(show_minimap)
+
+        layout.addWidget(self.editor, 1)
+        layout.addWidget(self.minimap)
+
+
+class LitePadApp(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("LitePad")
+        self.resize(1320, 820)
+        self.neural = NeuralCodeBrain()
+        self.indexer = ProjectIndexer()
+        self.settings = self.load_settings()
+        self.hotkeys = self.load_hotkeys()
+        self.actions_map = {}
+        self.word_wrap_enabled = bool(self.settings.get("word_wrap", False))
+        self.minimap_enabled = bool(self.settings.get("show_minimap", True))
+        self.error_panel_enabled = False
+        self.closed_files_history = []
+        self._sidebar_width = 240
+        self._sidebar_anim = None
+
+        self.tab_groups = []
+        self.active_group = None
+
+        self.apply_theme()
+        self.setup_ui()
+        self.setup_menus()
+        self.loaded_plugins = load_plugins(PACKAGES_DIR, self)
+
+        self.lint_timer = QTimer(self)
+        self.lint_timer.setSingleShot(True)
+        self.lint_timer.timeout.connect(self.analyze_current_tab)
+
+        self.restore_session()
+
+    def load_settings(self):
+        if os.path.isfile(SETTINGS_FILE):
+            try:
+                with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    merged = dict(DEFAULT_SETTINGS)
+                    merged.update(data)
+                    return merged
+            except Exception:
+                pass
+        return dict(DEFAULT_SETTINGS)
+
+    def save_settings(self):
+        try:
+            with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+                json.dump(self.settings, f, indent=2)
+        except OSError:
+            pass
+
+    def apply_editor_settings(self, ed):
+        font = get_editor_font(int(self.settings.get("font_size", 10)))
+        ed.setFont(font)
+        ed.setMarginsFont(font)
+        if ed.lexer():
+            ed.lexer().setDefaultFont(font)
+            for st in range(128):
+                ed.lexer().setFont(font, st)
+        ed.setTabWidth(int(self.settings.get("tab_width", 4)))
+        ed.setIndentationsUseTabs(not bool(self.settings.get("use_spaces", True)))
+        ed.setIndentationGuides(bool(self.settings.get("indent_guides", True)))
+        ed.setWrapMode(
+            QsciScintilla.WrapMode.WrapWord
+            if self.word_wrap_enabled
+            else QsciScintilla.WrapMode.WrapNone
+        )
+        if bool(self.settings.get("show_line_numbers", True)):
+            ed.update_line_number_width()
+        else:
+            ed.setMarginWidth(0, 0)
+
+    def load_hotkeys(self):
+        if os.path.isfile(KEYBINDINGS_FILE):
+            try:
+                with open(KEYBINDINGS_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    merged = dict(DEFAULT_HOTKEYS)
+                    merged.update(data)
+                    return merged
+            except Exception:
+                pass
+        return dict(DEFAULT_HOTKEYS)
+
+    def save_hotkeys(self):
+        with open(KEYBINDINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(self.hotkeys, f, indent=2)
+
+    def apply_theme(self):
+        self.setStyleSheet("""
+            QMainWindow, QWidget, QDialog {
+                background-color: #272822;
+                color: #F8F8F2;
+                font-family: "Segoe UI", sans-serif;
+            }
+            QTreeView, QListWidget {
+                outline: 0;
+                background-color: #1E1F1C;
+                border: none;
+                color: #CCCCCC;
+                font-size: 12px;
+            }
+            QTreeView::item { padding: 2px 4px; border-radius: 2px; }
+            QTreeView::item:hover { background-color: #2D2E2A; }
+            QTreeView::item:selected, QListWidget::item:selected {
+                background-color: #3E3D32;
+                color: #FFFFFF;
+            }
+            QScrollBar:horizontal, QScrollBar:vertical {
+                background: #1E1F1C;
+                width: 8px;
+                height: 8px;
+            }
+            QScrollBar::handle:horizontal, QScrollBar::handle:vertical {
+                background: #49483E;
+                border-radius: 4px;
+            }
+            QTabWidget::pane { border: none; }
+            QTabBar::tab {
+                background-color: #3E3D32;
+                color: #CFCFC2;
+                padding: 7px 16px;
+                border-right: 1px solid #272822;
+            }
+            QTabBar::tab:selected { background-color: #272822; color: #FFFFFF; }
+            QMenuBar { background-color: #1E1F1C; color: #F8F8F2; }
+            QMenuBar::item:selected, QMenu::item:selected { background-color: #49483E; }
+            QMenu { background-color: #272822; color: #F8F8F2; border: 1px solid #49483E; padding: 4px 0px; }
+            QMenu::item { padding: 5px 28px 5px 16px; }
+            QMenu::separator { height: 1px; background: #3E3D32; margin: 4px 8px; }
+            QLineEdit {
+                background-color: #3E3D32;
+                color: #F8F8F2;
+                border: 1px solid #555550;
+                padding: 4px;
+            }
+            QPushButton {
+                background-color: #49483E;
+                color: #F8F8F2;
+                border: none;
+                padding: 5px 10px;
+            }
+            QPushButton:hover { background-color: #5E5D52; }
+            QStatusBar { background-color: #1E1F1C; color: #CFCFC2; border-top: 1px solid #3E3D32; }
+        """)
+
+    def _create_tab_group(self):
+        tw = QTabWidget()
+        tw.setTabsClosable(True)
+        tw.setMovable(True)
+        tw.tabCloseRequested.connect(lambda idx, g=tw: self.close_tab_in_group(g, idx))
+        tw.currentChanged.connect(lambda idx, g=tw: self._set_active_group(g))
+        self.tab_groups.append(tw)
+        return tw
+
+    def _set_active_group(self, group):
+        if group in self.tab_groups:
+            self.active_group = group
+            self.update_title()
+            self.analyze_current_tab()
+
+    def setup_ui(self):
+        self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        self.sidebar = SidebarWidget(self)
+        self.sidebar.file_opened.connect(self.open_path)
+        self.sidebar.folders_changed.connect(self._on_sidebar_folders_changed)
+        self.sidebar.setMinimumWidth(0)
+        self.sidebar.hide()
+
+        right_panel = QWidget()
+        right_layout = QVBoxLayout(right_panel)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(0)
+
+        # Find & Replace bar
+        self.find_bar = QWidget()
+        fb_layout = QHBoxLayout(self.find_bar)
+        fb_layout.setContentsMargins(6, 4, 6, 4)
+        self.find_input = QLineEdit()
+        self.find_input.setPlaceholderText("Find...")
+        self.find_input.returnPressed.connect(self.find_next)
+        self.replace_input = QLineEdit()
+        self.replace_input.setPlaceholderText("Replace...")
+        btn_find = QPushButton("Find Next")
+        btn_rep = QPushButton("Replace")
+        btn_rep_all = QPushButton("Replace All")
+        btn_close = QPushButton("×")
+        btn_find.clicked.connect(self.find_next)
+        btn_rep.clicked.connect(self.replace_one)
+        btn_rep_all.clicked.connect(self.replace_all)
+        btn_close.clicked.connect(self.find_bar.hide)
+        for w in (self.find_input, self.replace_input, btn_find, btn_rep, btn_rep_all, btn_close):
+            fb_layout.addWidget(w)
+        self.find_bar.hide()
+
+        self.v_splitter = QSplitter(Qt.Orientation.Vertical)
+
+        # Split editor layout host
+        self.panes_host = QWidget()
+        self.panes_layout = QVBoxLayout(self.panes_host)
+        self.panes_layout.setContentsMargins(0, 0, 0, 0)
+        self.panes_layout.setSpacing(0)
+
+        first_group = self._create_tab_group()
+        self.active_group = first_group
+        self.panes_layout.addWidget(first_group)
+
+        # Project-wide Find in Files drawer
+        self.project_search = ProjectSearchPanel(self)
+        self.project_search.setMaximumHeight(210)
+        self.project_search.result_selected.connect(self.open_path_at_line)
+        self.project_search.hide()
+
+        # Optional Errors drawer
+        self.problems_list = QListWidget()
+        self.problems_list.setMaximumHeight(140)
+        self.problems_list.itemClicked.connect(self.jump_to_problem)
+        self.problems_list.hide()
+
+        self.v_splitter.addWidget(self.panes_host)
+        self.v_splitter.addWidget(self.project_search)
+        self.v_splitter.addWidget(self.problems_list)
+
+        right_layout.addWidget(self.find_bar)
+        right_layout.addWidget(self.v_splitter)
+
+        self.main_splitter.addWidget(self.sidebar)
+        self.main_splitter.addWidget(right_panel)
+        self.main_splitter.setCollapsible(0, True)
+        self.main_splitter.setSizes([0, 1320])
+
+        self.setCentralWidget(self.main_splitter)
+        self.status = QStatusBar()
+        self.cursor_label = QLabel("Ln 1, Col 1  ")
+        self.fw_label = QLabel("")
+        self.fw_label.setStyleSheet("color: #A6E22E; padding: 0 8px;")
+        self.lang_btn = QPushButton("PLAIN")
+        self.lang_btn.setStyleSheet("background: transparent; color: #CFCFC2; padding: 2px 8px;")
+        self.lang_btn.clicked.connect(self.choose_syntax_menu)
+        self.status.addPermanentWidget(self.cursor_label)
+        self.status.addPermanentWidget(self.fw_label)
+        self.status.addPermanentWidget(self.lang_btn)
+        self.setStatusBar(self.status)
+
+    def set_editor_layout(self, mode):
+        """Switches between 1, 2-col, 3-col, or 4-grid split editor panes."""
+        target_count = {"single": 1, "cols_2": 2, "cols_3": 3, "grid_4": 4}[mode]
+
+        # Ensure enough groups exist
+        while len(self.tab_groups) < target_count:
+            g = self._create_tab_group()
+            self.new_tab(group=g)
+
+        # Merge extra groups back into group 0 when shrinking layout
+        while len(self.tab_groups) > target_count:
+            extra = self.tab_groups.pop()
+            while extra.count() > 0:
+                w = extra.widget(0)
+                lbl = extra.tabText(0)
+                extra.removeTab(0)
+                self.tab_groups[0].addTab(w, lbl)
+            extra.deleteLater()
+
+        while self.panes_layout.count():
+            item = self.panes_layout.takeAt(0)
+            if item.widget():
+                item.widget().setParent(None)
+
+        if mode == "single":
+            self.panes_layout.addWidget(self.tab_groups[0])
+        elif mode in ("cols_2", "cols_3"):
+            sp = QSplitter(Qt.Orientation.Horizontal)
+            for g in self.tab_groups:
+                sp.addWidget(g)
+            self.panes_layout.addWidget(sp)
+        elif mode == "grid_4":
+            v_sp = QSplitter(Qt.Orientation.Vertical)
+            top_sp = QSplitter(Qt.Orientation.Horizontal)
+            bot_sp = QSplitter(Qt.Orientation.Horizontal)
+            top_sp.addWidget(self.tab_groups[0])
+            top_sp.addWidget(self.tab_groups[1])
+            bot_sp.addWidget(self.tab_groups[2])
+            bot_sp.addWidget(self.tab_groups[3])
+            v_sp.addWidget(top_sp)
+            v_sp.addWidget(bot_sp)
+            self.panes_layout.addWidget(v_sp)
+
+        self.active_group = self.tab_groups[0]
+        self.status.showMessage(f"Layout: {mode.replace('_', ' ').title()}")
+
+    def _add_action(self, menu, key, label, handler, checkable=False):
+        act = QAction(label, self)
+        act.setCheckable(checkable)
+        if key in self.hotkeys and self.hotkeys[key]:
+            act.setShortcut(QKeySequence(self.hotkeys[key]))
+        act.triggered.connect(handler)
+        menu.addAction(act)
+        self.actions_map[key] = act
+        return act
+
+    def setup_menus(self):
+        mb = self.menuBar()
+
+        file_menu = mb.addMenu("File")
+        self._add_action(file_menu, "new_file", "New File", self.new_tab)
+        self._add_action(file_menu, "open_file", "Open File...", self.open_file_dialog)
+        self._add_action(file_menu, "open_folder", "Add Folder to Project...", self.open_folder_dialog)
+        self._add_action(file_menu, "reopen_closed", "Reopen Closed File", self.reopen_last_closed)
+        file_menu.addSeparator()
+        self._add_action(file_menu, "save_file", "Save", self.save_current)
+        self._add_action(file_menu, "save_as", "Save As...", self.save_current_as)
+        self._add_action(file_menu, "close_tab", "Close Tab", self.close_active_tab)
+
+        edit_menu = mb.addMenu("Edit")
+        self._add_action(edit_menu, "undo", "Undo", lambda: self.current_editor() and self.current_editor().undo())
+        act_redo = self._add_action(edit_menu, "redo", "Redo", self.trigger_redo)
+        act_redo.setShortcuts([QKeySequence(self.hotkeys.get("redo", "Ctrl+Shift+Z")), QKeySequence("Ctrl+Y")])
+        edit_menu.addSeparator()
+        self._add_action(edit_menu, "duplicate_line", "Duplicate Line", lambda: self.current_editor() and self.current_editor().duplicate_line())
+        self._add_action(edit_menu, "delete_line", "Delete Line", lambda: self.current_editor() and self.current_editor().delete_line())
+        self._add_action(edit_menu, "move_line_up", "Move Line Up", lambda: self.current_editor() and self.current_editor().move_line(-1))
+        self._add_action(edit_menu, "move_line_down", "Move Line Down", lambda: self.current_editor() and self.current_editor().move_line(1))
+        self._add_action(edit_menu, "select_line", "Expand Selection to Line", lambda: self.current_editor() and self.current_editor().select_current_line())
+        self._add_action(edit_menu, "join_lines", "Join Lines", lambda: self.current_editor() and self.current_editor().join_lines())
+        edit_menu.addSeparator()
+        self._add_action(edit_menu, "toggle_comment", "Toggle Comment", lambda: self.current_editor() and self.current_editor().toggle_comment())
+        self._add_action(edit_menu, "toggle_block_comment", "Toggle Block Comment", lambda: self.current_editor() and self.current_editor().toggle_block_comment())
+        self._add_action(edit_menu, "format_code", "Format Code", self.format_current)
+        edit_menu.addSeparator()
+        self._add_action(edit_menu, "select_next", "Select Next Occurrence", self.select_next_occurrence)
+        self._add_action(edit_menu, "neural_complete", "Neural Autocomplete", self.trigger_complete)
+
+        find_menu = mb.addMenu("Find")
+        self._add_action(find_menu, "find_replace", "Find & Replace...", self.toggle_find_bar)
+        self._add_action(find_menu, "find_in_files", "Find in Files...", self.open_find_in_files)
+
+        view_menu = mb.addMenu("View")
+        self._add_action(view_menu, "toggle_sidebar", "Toggle Sidebar", self.toggle_sidebar)
+        act_mm = self._add_action(view_menu, "toggle_minimap", "Show Minimap", self.toggle_minimap, checkable=True)
+        act_mm.setChecked(self.minimap_enabled)
+        self._add_action(view_menu, "toggle_wrap", "Word Wrap", self.toggle_word_wrap, checkable=True)
+        self._add_action(view_menu, "toggle_fullscreen", "Toggle Full Screen", self.toggle_fullscreen)
+        layout_menu = view_menu.addMenu("Layout")
+        self._add_action(layout_menu, "layout_single", "Single", lambda: self.set_editor_layout("single"))
+        self._add_action(layout_menu, "layout_cols_2", "Columns: 2", lambda: self.set_editor_layout("cols_2"))
+        self._add_action(layout_menu, "layout_cols_3", "Columns: 3", lambda: self.set_editor_layout("cols_3"))
+        self._add_action(layout_menu, "layout_grid_4", "Grid: 4", lambda: self.set_editor_layout("grid_4"))
+
+        goto_menu = mb.addMenu("Goto")
+        self._add_action(goto_menu, "goto_anything", "Goto Anything...", self.open_goto_anything)
+        self._add_action(goto_menu, "goto_symbol", "Goto Symbol...", self.open_goto_symbol)
+        self._add_action(goto_menu, "goto_definition", "Goto Definition", self.goto_definition)
+        self._add_action(goto_menu, "command_palette", "Command Palette...", self.open_command_palette)
+
+        tools_menu = mb.addMenu("Tools")
+        self._add_action(tools_menu, "toggle_errors", "Check Errors / Show Error Panel", self.toggle_error_panel, checkable=True)
+        tools_menu.addSeparator()
+        act_train = QAction("Train Neural Brain on Folder...", self)
+        act_train.triggered.connect(self.train_brain_on_folder)
+        tools_menu.addAction(act_train)
+
+        pref_menu = mb.addMenu("Preferences")
+        act_hk = QAction("Settings & Key Bindings...", self)
+        act_hk.triggered.connect(self.customize_hotkeys)
+        pref_menu.addAction(act_hk)
+
+        act_json_km = QAction("Key Bindings (User JSON)", self)
+        act_json_km.triggered.connect(self.open_user_keymap_json)
+        pref_menu.addAction(act_json_km)
+
+        act_plug = QAction("Open Packages Folder", self)
+        act_plug.triggered.connect(lambda: os.startfile(PACKAGES_DIR))
+        pref_menu.addAction(act_plug)
+
+    def _on_sidebar_folders_changed(self, folders):
+        count = self.indexer.index_folders(folders, neural_brain=self.neural)
+        self.neural.scan_workspace_frameworks(folders)
+        self.project_search.set_folders(folders)
+        self.status.showMessage(f"Workspace: {len(folders)} folder(s), {count} files & symbols indexed")
+        self.save_session()
+
+    def iter_all_containers(self):
+        for g in self.tab_groups:
+            for i in range(g.count()):
+                w = g.widget(i)
+                if isinstance(w, (EditorTabContainer, ImageEditorContainer)):
+                    yield g, i, w
+
+    def current_container(self):
+        g = self.active_group or (self.tab_groups[0] if self.tab_groups else None)
+        if not g:
+            return None
+        w = g.currentWidget()
+        return w if isinstance(w, (EditorTabContainer, ImageEditorContainer)) else None
+
+    def current_editor(self):
+        c = self.current_container()
+        return c.editor if isinstance(c, EditorTabContainer) else None
+
+    def new_tab(self, file_path=None, group=None):
+        target_group = group or self.active_group or self.tab_groups[0]
+        if file_path and is_image_file(file_path):
+            container = ImageEditorContainer(file_path, self)
+            idx = target_group.addTab(container, os.path.basename(file_path))
+            target_group.setCurrentIndex(idx)
+            self.active_group = target_group
+            container.modificationChanged.connect(lambda mod, c=container: self.on_mod_changed(c, mod))
+            self.update_title()
+            self.lang_btn.setText("IMAGE")
+            self.fw_label.setText("")
+            return None
+        container = EditorTabContainer(self.neural, file_path, show_minimap=self.minimap_enabled)
+        ed = container.editor
+        self.apply_editor_settings(ed)
+        title = os.path.basename(file_path) if file_path else "untitled"
+        idx = target_group.addTab(container, title)
+        target_group.setCurrentIndex(idx)
+        self.active_group = target_group
+
+        ed.modificationChanged.connect(lambda mod, c=container: self.on_mod_changed(c, mod))
+        ed.textChanged.connect(lambda: self.lint_timer.start(250))
+        ed.cursorPositionChanged.connect(self.update_cursor_status)
+        ed.userListActivated.connect(self.on_user_list_selected)
+        ed.SCN_FOCUSIN.connect(lambda g=target_group: self._set_active_group(g))
+
+        self.update_title()
+        self.analyze_current_tab()
+        return ed
+
+    def on_mod_changed(self, container, modified):
+        for g in self.tab_groups:
+            idx = g.indexOf(container)
+            if idx != -1:
+                fp = container.file_path if isinstance(container, ImageEditorContainer) else container.editor.file_path
+                name = os.path.basename(fp) if fp else "untitled"
+                g.setTabText(idx, f"{name} *" if modified else name)
+                break
+        self.update_title()
+
+    def update_title(self):
+        c = self.current_container()
+        fp = c.file_path if isinstance(c, ImageEditorContainer) else (c.editor.file_path if c else None)
+        self.setWindowTitle(f"{fp} - LitePad" if fp else "untitled - LitePad")
+
+    def update_cursor_status(self, line, col):
+        self.cursor_label.setText(f"Ln {line + 1}, Col {col + 1}  ")
+
+    def on_user_list_selected(self, list_id, text):
+        ed = self.current_editor()
+        if not ed:
+            return
+        line, col = ed.getCursorPosition()
+        line_text = ed.text(line)[:col]
+        match = re.search(r"([A-Za-z0-9_<$\.@\-]+)$", line_text)
+        if match:
+            start_col = col - len(match.group(1))
+            ed.setSelection(line, start_col, line, col)
+            ed.replaceSelectedText(text)
+        else:
+            ed.insert(text)
+
+    def select_next_occurrence(self):
+        ed = self.current_editor()
+        if ed:
+            ed.select_next_occurrence()
+
+    def trigger_complete(self):
+        ed = self.current_editor()
+        if ed:
+            ed.trigger_neural_complete()
+
+    def toggle_minimap(self):
+        self.minimap_enabled = not self.minimap_enabled
+        if "toggle_minimap" in self.actions_map:
+            self.actions_map["toggle_minimap"].setChecked(self.minimap_enabled)
+        for _, _, container in self.iter_all_containers():
+            if hasattr(container, "minimap"):
+                container.minimap.setVisible(self.minimap_enabled)
+        self.settings["show_minimap"] = self.minimap_enabled
+        self.save_settings()
+
+    def toggle_sidebar(self):
+        if self._sidebar_anim and self._sidebar_anim.state() == QVariantAnimation.State.Running:
+            self._sidebar_anim.stop()
+        total = max(self.width(), 600)
+        sizes = self.main_splitter.sizes()
+        current_w = sizes[0] if self.sidebar.isVisible() else 0
+        hiding = self.sidebar.isVisible() and current_w > 10
+
+        if hiding:
+            self._sidebar_width = max(160, current_w)
+            start_w, end_w = current_w, 0
+        else:
+            self.sidebar.show()
+            start_w, end_w = 0, self._sidebar_width
+
+        anim = QVariantAnimation(self)
+        anim.setDuration(180)
+        anim.setStartValue(start_w)
+        anim.setEndValue(end_w)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.valueChanged.connect(lambda v: self.main_splitter.setSizes([int(v), max(200, total - int(v))]))
+        if hiding:
+            anim.finished.connect(self.sidebar.hide)
+        self._sidebar_anim = anim
+        anim.start()
+
+    def toggle_word_wrap(self):
+        self.word_wrap_enabled = not self.word_wrap_enabled
+        mode = QsciScintilla.WrapMode.WrapWord if self.word_wrap_enabled else QsciScintilla.WrapMode.WrapNone
+        for _, _, container in self.iter_all_containers():
+            container.editor.setWrapMode(mode)
+        self.status.showMessage(f"Word Wrap: {'ON' if self.word_wrap_enabled else 'OFF'}")
+
+    def toggle_fullscreen(self):
+        if self.isFullScreen():
+            self.showNormal()
+        else:
+            self.showFullScreen()
+
+    def toggle_error_panel(self):
+        self.error_panel_enabled = not self.error_panel_enabled
+        if "toggle_errors" in self.actions_map:
+            self.actions_map["toggle_errors"].setChecked(self.error_panel_enabled)
+        if not self.error_panel_enabled:
+            self.problems_list.hide()
+            ed = self.current_editor()
+            if ed:
+                ed.clear_error_highlights()
+            self.status.showMessage("Error checker hidden")
+        else:
+            self.analyze_current_tab()
+
+    def open_folder_dialog(self):
+        folder = QFileDialog.getExistingDirectory(self, "Add Folder to Project")
+        if folder:
+            self.sidebar.add_folder(folder, emit_signal=True)
+            if not self.sidebar.isVisible():
+                self.sidebar.show()
+                self.main_splitter.setSizes([self._sidebar_width, max(600, self.width() - self._sidebar_width)])
+
+    def open_path(self, path):
+        for g, idx, container in self.iter_all_containers():
+            cfp = container.file_path if isinstance(container, ImageEditorContainer) else container.editor.file_path
+            if cfp and os.path.abspath(cfp) == os.path.abspath(path):
+                g.setCurrentIndex(idx)
+                self.active_group = g
+                return container.editor if isinstance(container, EditorTabContainer) else None
+        try:
+            return self.new_tab(path)
+        except (PermissionError, OSError) as e:
+            QMessageBox.warning(self, "Access Denied", f"Cannot open file:\n{path}\n\n{e}")
+            return None
+
+    def open_path_at_line(self, path, line_no):
+        ed = self.open_path(path)
+        if ed and line_no:
+            ed.setCursorPosition(max(0, line_no - 1), 0)
+            ed.ensureLineVisible(max(0, line_no - 1))
+            ed.setFocus()
+
+    def open_file_dialog(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Open File", "", FILE_FILTERS)
+        if path:
+            self.open_path(path)
+
+    def reopen_last_closed(self):
+        while self.closed_files_history:
+            fp = self.closed_files_history.pop()
+            if os.path.isfile(fp):
+                self.open_path(fp)
+                return
+
+    def open_user_keymap_json(self):
+        if not os.path.isfile(KEYBINDINGS_FILE):
+            self.save_hotkeys()
+        self.open_path(KEYBINDINGS_FILE)
+
+    def save_current(self):
+        c = self.current_container()
+        if isinstance(c, ImageEditorContainer):
+            if c.file_path and c.save_file():
+                self.status.showMessage(f"Saved image: {c.file_path}")
+            else:
+                self.save_current_as()
+            return
+        ed = self.current_editor()
+        if not ed:
+            return
+        if ed.file_path:
+            if ed.save_file():
+                lang = ed.auto_detect_and_style()
+                if lang != "plain":
+                    self.neural.train_text(lang, ed.text(), save=True)
+                if os.path.abspath(ed.file_path) == os.path.abspath(KEYBINDINGS_FILE):
+                    self.hotkeys = self.load_hotkeys()
+                    for k, act in self.actions_map.items():
+                        if k in self.hotkeys:
+                            act.setShortcut(QKeySequence(self.hotkeys[k]))
+                self.status.showMessage(f"Saved: {ed.file_path}")
+        else:
+            self.save_current_as()
+
+    def save_current_as(self):
+        ed = self.current_editor()
+        if not ed:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Save File As", "", FILE_FILTERS)
+        if path and ed.save_file(path):
+            c = self.current_container()
+            if c and self.active_group:
+                idx = self.active_group.indexOf(c)
+                if idx != -1:
+                    self.active_group.setTabText(idx, os.path.basename(path))
+            self.update_title()
+            self.analyze_current_tab()
+            lang = ed.auto_detect_and_style()
+            if lang != "plain":
+                self.neural.train_text(lang, ed.text(), save=True)
+            self.status.showMessage(f"Saved: {path}")
+
+    def format_current(self):
+        ed = self.current_editor()
+        if not ed:
+            return
+        lang = ed.auto_detect_and_style()
+        try:
+            formatted = format_code(ed.text(), lang)
+            ed.setText(formatted)
+            self.status.showMessage(f"Formatted ({lang.upper()})")
+            self.analyze_current_tab()
+        except Exception as e:
+            QMessageBox.warning(self, "Format Error", str(e))
+
+    def choose_syntax_menu(self):
+        ed = self.current_editor()
+        if not ed:
+            return
+        menu = QMenu(self)
+        for lang in SUPPORTED_LANGUAGES:
+            act = menu.addAction(lang.upper())
+            act.triggered.connect(lambda checked=False, l=lang: (ed.set_language_manual(l), self.analyze_current_tab()))
+        menu.exec(self.lang_btn.mapToGlobal(self.lang_btn.rect().topLeft()))
+
+    def train_brain_on_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Select Code Folder to Train Neural Brain")
+        if folder:
+            count = self.neural.train_folder(folder)
+            QMessageBox.information(self, "Neural Training Complete", f"Trained neural model on {count} files.")
+
+    def analyze_current_tab(self):
+        ed = self.current_editor()
+        if not ed:
+            return
+        lang = ed.auto_detect_and_style()
+        self.lang_btn.setText(lang.upper())
+
+        fws = sorted(self.neural.detect_active_frameworks(ed.text(), ed.file_path))
+        self.fw_label.setText(f"[{', '.join(fw.title() for fw in fws)}]" if fws else "")
+
+        if not self.error_panel_enabled:
+            ed.clear_error_highlights()
+            self.problems_list.hide()
+            return
+
+        errors = check_errors(ed.text(), lang, neural_brain=self.neural)
+        ed.highlight_errors(errors)
+        self.problems_list.clear()
+        if errors:
+            for line_no, msg in errors:
+                item = QListWidgetItem(f"Line {line_no}: {msg}")
+                item.setData(Qt.ItemDataRole.UserRole, line_no)
+                self.problems_list.addItem(item)
+            self.problems_list.show()
+        else:
+            self.problems_list.hide()
+
+    def jump_to_problem(self, item):
+        ed = self.current_editor()
+        line_no = item.data(Qt.ItemDataRole.UserRole)
+        if ed and line_no:
+            ed.setCursorPosition(max(0, line_no - 1), 0)
+            ed.setFocus()
+
+    def toggle_find_bar(self):
+        if self.find_bar.isVisible():
+            self.find_bar.hide()
+        else:
+            self.find_bar.show()
+            ed = self.current_editor()
+            if ed and ed.hasSelectedText():
+                self.find_input.setText(ed.selectedText())
+            self.find_input.setFocus()
+            self.find_input.selectAll()
+
+    def open_find_in_files(self):
+        self.project_search.set_folders(self.sidebar.folder_paths)
+        ed = self.current_editor()
+        sel = ed.selectedText() if (ed and ed.hasSelectedText()) else ""
+        self.project_search.activate(sel)
+
+    def find_next(self):
+        ed = self.current_editor()
+        q = self.find_input.text()
+        if ed and q:
+            ed.findFirst(q, False, False, False, True)
+
+    def replace_one(self):
+        ed = self.current_editor()
+        if ed and ed.hasSelectedText():
+            ed.replaceSelectedText(self.replace_input.text())
+        self.find_next()
+
+    def replace_all(self):
+        ed = self.current_editor()
+        q = self.find_input.text()
+        rep = self.replace_input.text()
+        if not ed or not q:
+            return
+        text = ed.text()
+        count = text.count(q)
+        if count > 0:
+            ed.setText(text.replace(q, rep))
+            self.status.showMessage(f"Replaced {count} occurrences")
+
+    def open_goto_anything(self):
+        items = [(rel, full) for rel, full in self.indexer.files]
+        ed = self.current_editor()
+
+        def handle_choice(data):
+            target, line_no = data
+            if target == "__CURRENT_LINE__" and ed and line_no:
+                ed.setCursorPosition(max(0, line_no - 1), 0)
+                ed.ensureLineVisible(max(0, line_no - 1))
+                ed.setFocus()
+            elif target:
+                self.open_path_at_line(target, line_no)
+
+        dlg = QuickPalette(
+            "Goto Anything (Ctrl+P)",
+            "Type filename, file:line, or @symbol...",
+            items,
+            handle_choice,
+            symbols_provider=(lambda: ProjectIndexer.extract_symbols(ed.text())) if ed else None,
+            parent=self,
+        )
+        dlg.exec()
+
+    def open_goto_symbol(self):
+        ed = self.current_editor()
+        if not ed:
+            return
+        symbols = ProjectIndexer.extract_symbols(ed.text())
+        if not symbols:
+            self.status.showMessage("No symbols found in current file")
+            return
+        items = [(f"{name}  (Line {ln})", ("__CURRENT_LINE__", ln)) for name, ln in symbols]
+        dlg = QuickPalette(
+            "Goto Symbol (Ctrl+R)",
+            "Type function, class, or heading...",
+            items,
+            lambda data: (ed.setCursorPosition(max(0, data[1] - 1), 0), ed.setFocus()),
+            parent=self,
+        )
+        dlg.exec()
+
+    def goto_definition(self):
+        """F12: Jumps to the definition of the function or class under the cursor across the project."""
+        ed = self.current_editor()
+        if not ed:
+            return
+        line, col = ed.getCursorPosition()
+        word = ed.wordAtLineIndex(line, col)
+        if not word:
+            return
+        hits = self.indexer.lookup_definition(word)
+        if not hits:
+            self.status.showMessage(f"No definition found for '{word}'")
+            return
+        if len(hits) == 1:
+            self.open_path_at_line(hits[0][0], hits[0][1])
+        else:
+            items = [(f"{os.path.basename(fp)}:{ln}  ({fp})", (fp, ln)) for fp, ln in hits]
+            dlg = QuickPalette(
+                f"Definitions for '{word}'",
+                "Select definition...",
+                items,
+                lambda data: self.open_path_at_line(data[0], data[1]),
+                parent=self,
+            )
+            dlg.exec()
+
+    def open_command_palette(self):
+        cmds = [
+            ("File: New File", self.new_tab),
+            ("File: Open File", self.open_file_dialog),
+            ("File: Add Folder to Project", self.open_folder_dialog),
+            ("File: Reopen Closed File (Ctrl+Shift+T)", self.reopen_last_closed),
+            ("File: Save", self.save_current),
+            ("Edit: Duplicate Line (Ctrl+D)", lambda: self.current_editor() and self.current_editor().duplicate_line()),
+            ("Edit: Toggle Comment (Ctrl+/)", lambda: self.current_editor() and self.current_editor().toggle_comment()),
+            ("Edit: Format Code (Ctrl+Alt+F)", self.format_current),
+            ("Find: Find in Files (Ctrl+Shift+F)", self.open_find_in_files),
+            ("Goto: Goto Anything (Ctrl+P)", self.open_goto_anything),
+            ("Goto: Goto Definition (F12)", self.goto_definition),
+            ("View: Toggle Sidebar (Ctrl+Shift+S)", self.toggle_sidebar),
+            ("View: Toggle Minimap (Ctrl+M)", self.toggle_minimap),
+            ("View: Layout Single (Alt+Shift+1)", lambda: self.set_editor_layout("single")),
+            ("View: Layout 2 Columns (Alt+Shift+2)", lambda: self.set_editor_layout("cols_2")),
+            ("View: Layout 3 Columns (Alt+Shift+3)", lambda: self.set_editor_layout("cols_3")),
+            ("View: Layout 4 Grid (Alt+Shift+5)", lambda: self.set_editor_layout("grid_4")),
+            ("Tools: Check Errors / Show Error Panel (Ctrl+Shift+E)", self.toggle_error_panel),
+            ("Preferences: Settings & Key Bindings", self.customize_hotkeys),
+        ]
+        dlg = QuickPalette("Command Palette", "Type a command...", cmds, lambda cb: cb(), parent=self)
+        dlg.exec()
+
+    def customize_hotkeys(self):
+        dlg = PreferencesDialog(
+            self.settings, DEFAULT_SETTINGS, self.hotkeys, DEFAULT_HOTKEYS, self.actions_map, self
+        )
+        if dlg.exec():
+            self.settings, self.hotkeys = dlg.get_results()
+            self.save_settings()
+            self.save_hotkeys()
+            self.word_wrap_enabled = bool(self.settings.get("word_wrap", False))
+            for key, act in self.actions_map.items():
+                if key in self.hotkeys:
+                    act.setShortcut(QKeySequence(self.hotkeys[key]))
+            for _, _, container in self.iter_all_containers():
+                self.apply_editor_settings(container.editor)
+            self.status.showMessage("Preferences & key bindings saved")
+
+    def close_active_tab(self):
+        g = self.active_group or self.tab_groups[0]
+        self.close_tab_in_group(g, g.currentIndex())
+
+    def close_tab_in_group(self, group, index):
+        container = group.widget(index)
+        ed = container if isinstance(container, ImageEditorContainer) else (container.editor if isinstance(container, EditorTabContainer) else None)
+        if ed and ed.isModified():
+            reply = QMessageBox.question(
+                self,
+                "Unsaved Changes",
+                "Save changes before closing?",
+                QMessageBox.StandardButton.Save
+                | QMessageBox.StandardButton.Discard
+                | QMessageBox.StandardButton.Cancel,
+            )
+            if reply == QMessageBox.StandardButton.Save:
+                group.setCurrentIndex(index)
+                self.active_group = group
+                self.save_current()
+            elif reply == QMessageBox.StandardButton.Cancel:
+                return
+        if ed and ed.file_path:
+            self.closed_files_history.append(ed.file_path)
+        group.removeTab(index)
+        if group.count() == 0:
+            self.new_tab(group=group)
+
+    def save_session(self):
+        open_files = []
+        for _, _, container in self.iter_all_containers():
+            fp = container.file_path if isinstance(container, ImageEditorContainer) else container.editor.file_path
+            if fp and os.path.isfile(fp):
+                open_files.append(fp)
+        data = {
+            "folders": self.sidebar.folder_paths,
+            "sidebar_visible": self.sidebar.isVisible(),
+            "sidebar_width": self._sidebar_width,
+            "open_files": open_files,
+            "active_index": self.tab_groups[0].currentIndex() if self.tab_groups else 0,
+        }
+        try:
+            with open(SESSION_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except OSError:
+            pass
+
+    def restore_session(self):
+        data = {}
+        if os.path.isfile(SESSION_FILE):
+            try:
+                with open(SESSION_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        self._sidebar_width = max(160, int(data.get("sidebar_width", 240)))
+        folders = data.get("folders", [])
+        if not folders and data.get("last_folder"):
+            folders = [data["last_folder"]]
+        for fp in folders:
+            self.sidebar.add_folder(fp, emit_signal=False)
+        if self.sidebar.folder_paths:
+            self.indexer.index_folders(self.sidebar.folder_paths, neural_brain=self.neural)
+            self.neural.scan_workspace_frameworks(self.sidebar.folder_paths)
+            self.project_search.set_folders(self.sidebar.folder_paths)
+            if bool(data.get("sidebar_visible", True)):
+                self.sidebar.show()
+                self.main_splitter.setSizes([self._sidebar_width, max(600, self.width() - self._sidebar_width)])
+
+        restored = 0
+        for fp in data.get("open_files", []):
+            if os.path.isfile(fp):
+                try:
+                    self.new_tab(fp)
+                    restored += 1
+                except OSError:
+                    pass
+        if restored == 0:
+            self.new_tab()
+        else:
+            idx = data.get("active_index", 0)
+            if 0 <= idx < self.tab_groups[0].count():
+                self.tab_groups[0].setCurrentIndex(idx)
+
+    def trigger_redo(self):
+        c = self.current_container()
+        if not c:
+            return
+        if isinstance(c, ImageEditorContainer):
+            c.redo()
+        elif hasattr(c, "editor"):
+            c.editor.redo()
+
+    def keyPressEvent(self, event):
+        mods = event.modifiers()
+        if (mods & Qt.KeyboardModifier.ControlModifier) and (mods & Qt.KeyboardModifier.ShiftModifier) and event.key() == Qt.Key.Key_Z:
+            self.trigger_redo()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def closeEvent(self, event):
+        self.save_session()
+        super().closeEvent(event)
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    window = LitePadApp()
+    window.show()
+    sys.exit(app.exec())
