@@ -3,7 +3,7 @@ import os
 import re
 import sys
 from PyQt6.QtCore import Qt, QTimer, QEasingCurve, QVariantAnimation
-from PyQt6.QtGui import QAction, QColor, QKeySequence
+from PyQt6.QtGui import QAction, QColor, QIcon, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication,
     QDialog,
@@ -38,6 +38,8 @@ from git_gutter import compute_git_diff_markers
 from project_search import ProjectSearchPanel
 from image_editor import ImageEditorContainer, is_image_file
 
+__version__ = "1.0.0"
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOCAL_APP_DATA = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
 DATA_DIR = os.path.join(LOCAL_APP_DATA, "LitePad")
@@ -56,7 +58,7 @@ for _legacy_name, _target_path in (
     _legacy_path = os.path.join(BASE_DIR, _legacy_name)
     if not os.path.exists(_target_path) and os.path.isfile(_legacy_path):
         try:
-            with open(_legacy_path, "r", encoding="utf-8") as _src, open(_target_path, "w", encoding="utf-8") as _dst:
+            with open(_legacy_path, "rb") as _src, open(_target_path, "wb") as _dst:
                 _dst.write(_src.read())
         except OSError:
             pass
@@ -156,11 +158,26 @@ class QuickPalette(QDialog):
         self.list_widget.itemActivated.connect(self.run_item)
         self.filter_items("")
 
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.reject()
+            return
+        if event.key() in (Qt.Key.Key_Down, Qt.Key.Key_Up) and self.search.hasFocus():
+            row = self.list_widget.currentRow()
+            if event.key() == Qt.Key.Key_Down:
+                row = min(self.list_widget.count() - 1, row + 1)
+            else:
+                row = max(0, row - 1)
+            if self.list_widget.count() > 0:
+                self.list_widget.setCurrentRow(row)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def filter_items(self, text):
         self.list_widget.clear()
         raw = text.strip()
 
-        # @symbol mode inside current file
         if raw.startswith("@") and self.symbols_provider:
             sym_q = raw[1:]
             for name, ln in self.symbols_provider():
@@ -173,7 +190,6 @@ class QuickPalette(QDialog):
                 self.list_widget.setCurrentRow(0)
             return
 
-        # :line mode inside current file
         if raw.startswith(":") and raw[1:].isdigit():
             ln = int(raw[1:])
             item = QListWidgetItem(f"Jump to Line {ln}")
@@ -182,7 +198,6 @@ class QuickPalette(QDialog):
             self.list_widget.setCurrentRow(0)
             return
 
-        # file:line operator
         line_override = None
         file_q = raw
         if ":" in raw:
@@ -217,7 +232,6 @@ class QuickPalette(QDialog):
             self.on_select(data)
 
 
-
 def fix_monokai_php_styles(editor):
     try:
         from theme_monokai import fix_monokai_php_styles as _impl
@@ -246,6 +260,8 @@ class CodeEditor(QsciScintilla):
         self.file_path = file_path
         self.current_lang = "plain"
         self.manual_lang = None
+        self._file_encoding = "utf-8"
+        self._eol_mode = QsciScintilla.EolMode.EolUnix
         self.setup_editor()
         if file_path:
             self.load_file(file_path)
@@ -373,6 +389,18 @@ class CodeEditor(QsciScintilla):
             self.setLexer(build_monokai_lexer(detected, self))
         fix_monokai_php_styles(self)
         return self.current_lang
+
+    def encoding_label(self):
+        enc = getattr(self, "_file_encoding", "utf-8")
+        if enc == "utf-8-sig":
+            return "UTF-8 BOM"
+        if enc == "cp1252":
+            return "CP1252"
+        return "UTF-8"
+
+    def eol_label(self):
+        mode = getattr(self, "_eol_mode", self.eolMode())
+        return "CRLF" if mode == QsciScintilla.EolMode.EolWindows else "LF"
 
     def duplicate_line(self):
         self.beginUndoAction()
@@ -552,7 +580,7 @@ class CodeEditor(QsciScintilla):
         existing = set()
         last_end = 0
         for i in range(count):
-            a = self.SendScintilla(2579, i)  # SCI_GETSELECTIONNANCHOR
+            a = self.SendScintilla(2579, i)
             e = self.SendScintilla(SCI_GETSELECTIONNEND, i)
             lo, hi = min(a, e), max(a, e)
             existing.add((lo, hi))
@@ -651,9 +679,30 @@ class CodeEditor(QsciScintilla):
             line_len = max(1, len(self.text(idx)))
             self.fillIndicatorRange(idx, 0, idx, line_len, self.ERROR_INDICATOR)
 
+    def _detect_encoding_and_eol(self, raw_bytes):
+        eol_mode = (
+            QsciScintilla.EolMode.EolWindows
+            if b"\r\n" in raw_bytes
+            else QsciScintilla.EolMode.EolUnix
+        )
+        if raw_bytes.startswith(b"\xef\xbb\xbf"):
+            return "utf-8-sig", eol_mode
+        try:
+            raw_bytes.decode("utf-8")
+            return "utf-8", eol_mode
+        except UnicodeDecodeError:
+            return "cp1252", eol_mode
+
     def load_file(self, path):
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            self.setText(f.read())
+        with open(path, "rb") as f:
+            raw = f.read()
+        encoding, eol_mode = self._detect_encoding_and_eol(raw)
+        text = raw.decode(encoding, errors="replace")
+        self._file_encoding = encoding
+        self._eol_mode = eol_mode
+        self.setEolMode(eol_mode)
+        self.setText(text)
+        self.convertEols(eol_mode)
         self.file_path = path
         self.manual_lang = None
         self.setModified(False)
@@ -665,13 +714,15 @@ class CodeEditor(QsciScintilla):
         target = path or self.file_path
         if not target:
             return False
+        encoding = getattr(self, "_file_encoding", "utf-8")
         try:
-            with open(target, "w", encoding="utf-8") as f:
+            with open(target, "w", encoding=encoding, newline="") as f:
                 f.write(self.text())
-        except (PermissionError, OSError) as e:
+        except (PermissionError, OSError, UnicodeEncodeError) as e:
             QMessageBox.warning(self, "Save Failed", f"Cannot write to file:\n{target}\n\n{e}")
             return False
         self.file_path = target
+        self._eol_mode = self.eolMode()
         self.setModified(False)
         self.auto_detect_and_style()
         self.refresh_git_gutter()
@@ -698,7 +749,7 @@ class EditorTabContainer(QWidget):
 class LitePadApp(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("LitePad")
+        self.setWindowTitle(f"LitePad v{__version__}")
         self.resize(1320, 820)
         self.neural = NeuralCodeBrain()
         self.indexer = ProjectIndexer()
@@ -779,8 +830,11 @@ class LitePadApp(QMainWindow):
         return dict(DEFAULT_HOTKEYS)
 
     def save_hotkeys(self):
-        with open(KEYBINDINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump(self.hotkeys, f, indent=2)
+        try:
+            with open(KEYBINDINGS_FILE, "w", encoding="utf-8") as f:
+                json.dump(self.hotkeys, f, indent=2)
+        except OSError:
+            pass
 
     def apply_theme(self):
         self.setStyleSheet("""
@@ -853,6 +907,7 @@ class LitePadApp(QMainWindow):
         if group in self.tab_groups:
             self.active_group = group
             self.update_title()
+            self.update_editor_status_badges()
             self.analyze_current_tab()
 
     def setup_ui(self):
@@ -932,33 +987,52 @@ class LitePadApp(QMainWindow):
 
         self.setCentralWidget(self.main_splitter)
         self.status = QStatusBar()
-        self.copyright_lbl = QLabel('Copyright <a href="https://smartupworld.com" style="color: #8F908A; text-decoration: none;">Smartupworld</a>')
+        self.copyright_lbl = QLabel(f"LitePad v{__version__} · Smartupworld")
         self.copyright_lbl.setStyleSheet("color: #8F908A; font-size: 11px; padding: 0 6px;")
-        self.copyright_lbl.setTextFormat(Qt.TextFormat.RichText)
-        self.copyright_lbl.setOpenExternalLinks(True)
-        self.copyright_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         self.status.addWidget(self.copyright_lbl)
+
+        self.error_btn = QPushButton("● 0")
+        self.error_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.error_btn.setToolTip("No errors — Click to toggle Error Panel (Ctrl+Shift+E)")
+        self.error_btn.setStyleSheet("background: transparent; color: #8F908A; font-size: 11px; padding: 2px 8px;")
+        self.error_btn.clicked.connect(self.toggle_error_panel)
+
         self.cursor_label = QLabel("Ln 1, Col 1  ")
+        self.enc_label = QLabel("UTF-8")
+        self.enc_label.setStyleSheet("color: #A6A89E; font-size: 11px; padding: 0 6px;")
+        self.eol_label = QLabel("LF")
+        self.eol_label.setStyleSheet("color: #A6A89E; font-size: 11px; padding: 0 6px;")
         self.fw_label = QLabel("")
         self.fw_label.setStyleSheet("color: #A6E22E; padding: 0 8px;")
         self.lang_btn = QPushButton("PLAIN")
         self.lang_btn.setStyleSheet("background: transparent; color: #CFCFC2; padding: 2px 8px;")
         self.lang_btn.clicked.connect(self.choose_syntax_menu)
+
+        self.status.addPermanentWidget(self.error_btn)
         self.status.addPermanentWidget(self.cursor_label)
+        self.status.addPermanentWidget(self.enc_label)
+        self.status.addPermanentWidget(self.eol_label)
         self.status.addPermanentWidget(self.fw_label)
         self.status.addPermanentWidget(self.lang_btn)
         self.setStatusBar(self.status)
+
+    def update_editor_status_badges(self):
+        ed = self.current_editor()
+        if ed:
+            self.enc_label.setText(ed.encoding_label())
+            self.eol_label.setText(ed.eol_label())
+        else:
+            self.enc_label.setText("")
+            self.eol_label.setText("")
 
     def set_editor_layout(self, mode):
         """Switches between 1, 2-col, 3-col, or 4-grid split editor panes."""
         target_count = {"single": 1, "cols_2": 2, "cols_3": 3, "grid_4": 4}[mode]
 
-        # Ensure enough groups exist
         while len(self.tab_groups) < target_count:
             g = self._create_tab_group()
             self.new_tab(group=g)
 
-        # Merge extra groups back into group 0 when shrinking layout
         while len(self.tab_groups) > target_count:
             extra = self.tab_groups.pop()
             while extra.count() > 0:
@@ -1019,7 +1093,7 @@ class LitePadApp(QMainWindow):
         self._add_action(file_menu, "close_tab", "Close Tab", self.close_active_tab)
 
         edit_menu = mb.addMenu("Edit")
-        self._add_action(edit_menu, "undo", "Undo", lambda: self.current_editor() and self.current_editor().undo())
+        self._add_action(edit_menu, "undo", "Undo", self.trigger_undo)
         act_redo = self._add_action(edit_menu, "redo", "Redo", self.trigger_redo)
         act_redo.setShortcuts([QKeySequence(self.hotkeys.get("redo", "Ctrl+Shift+Z")), QKeySequence("Ctrl+Y")])
         edit_menu.addSeparator()
@@ -1079,6 +1153,20 @@ class LitePadApp(QMainWindow):
         act_plug.triggered.connect(lambda: os.startfile(PACKAGES_DIR))
         pref_menu.addAction(act_plug)
 
+        help_menu = mb.addMenu("Help")
+        act_about = QAction("About LitePad", self)
+        act_about.triggered.connect(self.show_about_dialog)
+        help_menu.addAction(act_about)
+
+    def show_about_dialog(self):
+        QMessageBox.about(
+            self,
+            f"About LitePad v{__version__}",
+            f"LitePad v{__version__}\n"
+            "Lightweight code and text editor built with Python, PyQt6, and QScintilla.\n"
+            "Developed by Smartupworld (https://smartupworld.com).",
+        )
+
     def _on_sidebar_folders_changed(self, folders):
         count = self.indexer.index_folders(folders, neural_brain=self.neural)
         self.neural.scan_workspace_frameworks(folders)
@@ -1104,24 +1192,48 @@ class LitePadApp(QMainWindow):
         c = self.current_container()
         return c.editor if isinstance(c, EditorTabContainer) else None
 
+    def _find_empty_untitled_tab(self, group):
+        if group.count() == 1:
+            w = group.widget(0)
+            if isinstance(w, EditorTabContainer):
+                ed = w.editor
+                if ed.file_path is None and not ed.isModified() and not ed.text():
+                    return 0
+        return -1
+
     def new_tab(self, file_path=None, group=None):
         target_group = group or self.active_group or self.tab_groups[0]
+        empty_untitled_idx = self._find_empty_untitled_tab(target_group) if file_path else -1
+
         if file_path and is_image_file(file_path):
             container = ImageEditorContainer(file_path, self)
             idx = target_group.addTab(container, os.path.basename(file_path))
             target_group.setCurrentIndex(idx)
+            if empty_untitled_idx != -1:
+                old_w = target_group.widget(empty_untitled_idx)
+                target_group.removeTab(empty_untitled_idx)
+                if old_w:
+                    old_w.deleteLater()
             self.active_group = target_group
             container.modificationChanged.connect(lambda mod, c=container: self.on_mod_changed(c, mod))
             self.update_title()
+            self.update_editor_status_badges()
             self.lang_btn.setText("IMAGE")
             self.fw_label.setText("")
+            self.error_btn.setVisible(False)
             return None
+
         container = EditorTabContainer(self.neural, file_path, show_minimap=self.minimap_enabled)
         ed = container.editor
         self.apply_editor_settings(ed)
         title = os.path.basename(file_path) if file_path else "untitled"
         idx = target_group.addTab(container, title)
         target_group.setCurrentIndex(idx)
+        if empty_untitled_idx != -1:
+            old_w = target_group.widget(empty_untitled_idx)
+            target_group.removeTab(empty_untitled_idx)
+            if old_w:
+                old_w.deleteLater()
         self.active_group = target_group
 
         ed.modificationChanged.connect(lambda mod, c=container: self.on_mod_changed(c, mod))
@@ -1131,6 +1243,7 @@ class LitePadApp(QMainWindow):
         ed.SCN_FOCUSIN.connect(lambda g=target_group: self._set_active_group(g))
 
         self.update_title()
+        self.update_editor_status_badges()
         self.analyze_current_tab()
         return ed
 
@@ -1216,7 +1329,8 @@ class LitePadApp(QMainWindow):
         self.word_wrap_enabled = not self.word_wrap_enabled
         mode = QsciScintilla.WrapMode.WrapWord if self.word_wrap_enabled else QsciScintilla.WrapMode.WrapNone
         for _, _, container in self.iter_all_containers():
-            container.editor.setWrapMode(mode)
+            if hasattr(container, "editor"):
+                container.editor.setWrapMode(mode)
         self.status.showMessage(f"Word Wrap: {'ON' if self.word_wrap_enabled else 'OFF'}")
 
     def toggle_fullscreen(self):
@@ -1231,10 +1345,7 @@ class LitePadApp(QMainWindow):
             self.actions_map["toggle_errors"].setChecked(self.error_panel_enabled)
         if not self.error_panel_enabled:
             self.problems_list.hide()
-            ed = self.current_editor()
-            if ed:
-                ed.clear_error_highlights()
-            self.status.showMessage("Error checker hidden")
+            self.status.showMessage("Error panel hidden (live error dot remains active)")
         else:
             self.analyze_current_tab()
 
@@ -1252,6 +1363,8 @@ class LitePadApp(QMainWindow):
             if cfp and os.path.abspath(cfp) == os.path.abspath(path):
                 g.setCurrentIndex(idx)
                 self.active_group = g
+                self.update_title()
+                self.update_editor_status_badges()
                 return container.editor if isinstance(container, EditorTabContainer) else None
         try:
             return self.new_tab(path)
@@ -1288,12 +1401,11 @@ class LitePadApp(QMainWindow):
         if isinstance(c, ImageEditorContainer):
             if c.file_path and c.save_file():
                 self.status.showMessage(f"Saved image: {c.file_path}")
-            else:
-                self.save_current_as()
-            return
+                return True
+            return self.save_current_as()
         ed = self.current_editor()
         if not ed:
-            return
+            return False
         if ed.file_path:
             if ed.save_file():
                 lang = ed.auto_detect_and_style()
@@ -1304,14 +1416,16 @@ class LitePadApp(QMainWindow):
                     for k, act in self.actions_map.items():
                         if k in self.hotkeys:
                             act.setShortcut(QKeySequence(self.hotkeys[k]))
+                self.update_editor_status_badges()
                 self.status.showMessage(f"Saved: {ed.file_path}")
-        else:
-            self.save_current_as()
+                return True
+            return False
+        return self.save_current_as()
 
     def save_current_as(self):
         ed = self.current_editor()
         if not ed:
-            return
+            return False
         path, _ = QFileDialog.getSaveFileName(self, "Save File As", "", FILE_FILTERS)
         if path and ed.save_file(path):
             c = self.current_container()
@@ -1320,11 +1434,14 @@ class LitePadApp(QMainWindow):
                 if idx != -1:
                     self.active_group.setTabText(idx, os.path.basename(path))
             self.update_title()
+            self.update_editor_status_badges()
             self.analyze_current_tab()
             lang = ed.auto_detect_and_style()
             if lang != "plain":
                 self.neural.train_text(lang, ed.text(), save=True)
             self.status.showMessage(f"Saved: {path}")
+            return True
+        return False
 
     def format_current(self):
         ed = self.current_editor()
@@ -1356,29 +1473,53 @@ class LitePadApp(QMainWindow):
             QMessageBox.information(self, "Neural Training Complete", f"Trained neural model on {count} files.")
 
     def analyze_current_tab(self):
-        ed = self.current_editor()
-        if not ed:
+        c = self.current_container()
+        if not isinstance(c, EditorTabContainer):
+            self.error_btn.setVisible(False)
+            self.problems_list.hide()
             return
+
+        self.error_btn.setVisible(True)
+        ed = c.editor
         lang = ed.auto_detect_and_style()
         self.lang_btn.setText(lang.upper())
+        self.update_editor_status_badges()
 
         fws = sorted(self.neural.detect_active_frameworks(ed.text(), ed.file_path))
         self.fw_label.setText(f"[{', '.join(fw.title() for fw in fws)}]" if fws else "")
 
-        if not self.error_panel_enabled:
-            ed.clear_error_highlights()
-            self.problems_list.hide()
-            return
-
-        errors = check_errors(ed.text(), lang, neural_brain=self.neural)
+        errors = check_errors(ed.text(), lang, neural_brain=self.neural, file_path=ed.file_path)
         ed.highlight_errors(errors)
+
+        if hasattr(c, "minimap"):
+            c.minimap.set_error_lines([ln for ln, _ in errors])
+
+        pkgs = getattr(self.neural, "active_error_packages", [])
+        pkg_note = f"Active checkers: {', '.join(p.upper() for p in pkgs)}" if pkgs else "No active error checkers"
+
+        if errors:
+            self.error_btn.setText(f"● {len(errors)}")
+            self.error_btn.setStyleSheet(
+                "background: transparent; color: #F92672; font-weight: bold; font-size: 11px; padding: 2px 8px;"
+            )
+            self.error_btn.setToolTip(f"{len(errors)} error(s) — {pkg_note}\nClick to toggle Error Panel")
+        else:
+            self.error_btn.setText("● 0")
+            self.error_btn.setStyleSheet(
+                "background: transparent; color: #8F908A; font-size: 11px; padding: 2px 8px;"
+            )
+            self.error_btn.setToolTip(f"No errors — {pkg_note}\nClick to toggle Error Panel")
+
         self.problems_list.clear()
         if errors:
             for line_no, msg in errors:
                 item = QListWidgetItem(f"Line {line_no}: {msg}")
                 item.setData(Qt.ItemDataRole.UserRole, line_no)
                 self.problems_list.addItem(item)
-            self.problems_list.show()
+            if self.error_panel_enabled:
+                self.problems_list.show()
+            else:
+                self.problems_list.hide()
         else:
             self.problems_list.hide()
 
@@ -1387,6 +1528,7 @@ class LitePadApp(QMainWindow):
         line_no = item.data(Qt.ItemDataRole.UserRole)
         if ed and line_no:
             ed.setCursorPosition(max(0, line_no - 1), 0)
+            ed.ensureLineVisible(max(0, line_no - 1))
             ed.setFocus()
 
     def toggle_find_bar(self):
@@ -1518,6 +1660,7 @@ class LitePadApp(QMainWindow):
             ("View: Layout 4 Grid (Alt+Shift+5)", lambda: self.set_editor_layout("grid_4")),
             ("Tools: Check Errors / Show Error Panel (Ctrl+Shift+E)", self.toggle_error_panel),
             ("Preferences: Settings & Key Bindings", self.customize_hotkeys),
+            ("Help: About LitePad", self.show_about_dialog),
         ]
         dlg = QuickPalette("Command Palette", "Type a command...", cmds, lambda cb: cb(), parent=self)
         dlg.exec()
@@ -1535,7 +1678,8 @@ class LitePadApp(QMainWindow):
                 if key in self.hotkeys:
                     act.setShortcut(QKeySequence(self.hotkeys[key]))
             for _, _, container in self.iter_all_containers():
-                self.apply_editor_settings(container.editor)
+                if hasattr(container, "editor"):
+                    self.apply_editor_settings(container.editor)
             self.status.showMessage("Preferences & key bindings saved")
 
     def close_active_tab(self):
@@ -1543,6 +1687,8 @@ class LitePadApp(QMainWindow):
         self.close_tab_in_group(g, g.currentIndex())
 
     def close_tab_in_group(self, group, index):
+        if index < 0 or index >= group.count():
+            return
         container = group.widget(index)
         ed = container if isinstance(container, ImageEditorContainer) else (container.editor if isinstance(container, EditorTabContainer) else None)
         if ed and ed.isModified():
@@ -1557,7 +1703,8 @@ class LitePadApp(QMainWindow):
             if reply == QMessageBox.StandardButton.Save:
                 group.setCurrentIndex(index)
                 self.active_group = group
-                self.save_current()
+                if not self.save_current():
+                    return
             elif reply == QMessageBox.StandardButton.Cancel:
                 return
         if ed and ed.file_path:
@@ -1565,6 +1712,7 @@ class LitePadApp(QMainWindow):
         group.removeTab(index)
         if group.count() == 0:
             self.new_tab(group=group)
+        self.update_editor_status_badges()
 
     def save_session(self):
         open_files = []
@@ -1661,7 +1809,24 @@ class LitePadApp(QMainWindow):
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        import ctypes
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("smartupworld.litepad.editor.1.0")
+        except Exception:
+            pass
     app = QApplication(sys.argv)
+    app_icon = None
+    for name in ("icon.ico", "icon.png", "icon.jpg"):
+        fp = os.path.join(BASE_DIR, name)
+        if os.path.isfile(fp):
+            ic = QIcon(fp)
+            if not ic.isNull():
+                app_icon = ic
+                app.setWindowIcon(app_icon)
+                break
     window = LitePadApp()
+    if app_icon and not app_icon.isNull():
+        window.setWindowIcon(app_icon)
     window.show()
     sys.exit(app.exec())

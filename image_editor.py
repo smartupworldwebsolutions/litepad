@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -156,9 +157,16 @@ class PaintCanvas(QWidget):
         self._crop_drag_origin = QPoint()
         self._crop_orig_rect = QRect()
         self._init_transform_state()
+
+        # Move tool state (supports moving active selection OR whole active layer)
         self._move_drag = False
         self._move_origin = QPoint()
         self._move_orig_img = QImage()
+        self._move_sel_mode = False
+        self._move_sel_float = QImage()
+        self._move_sel_base = QImage()
+        self._move_sel_orig_rect = QRect()
+
         self.layers = [
             {
                 "name": "Background",
@@ -173,6 +181,19 @@ class PaintCanvas(QWidget):
         self._redo_stack = []
 
         self._sync_size()
+        self.update_cursor()
+
+    def update_cursor(self):
+        if self._crop_mode or self._xform_active:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        elif self.tool == "move":
+            self.setCursor(Qt.CursorShape.ClosedHandCursor if self._move_drag else Qt.CursorShape.OpenHandCursor)
+        elif self.tool == "text":
+            self.setCursor(Qt.CursorShape.IBeamCursor)
+        elif self.tool in ("select", "line", "arrow", "rect", "roundrect", "ellipse", "picker", "fill"):
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            self.setCursor(Qt.CursorShape.CrossCursor)
 
     def _sync_size(self):
         w = max(1, int(self.image.width() * self.zoom))
@@ -214,16 +235,18 @@ class PaintCanvas(QWidget):
             for lyr in snap["layers"]
         ]
         self.active_layer_idx = max(0, min(snap["active_layer_idx"], len(self.layers) - 1))
+        if "selection" in snap:
+            self._selection_rect = QRect(snap["selection"])
         self.composite_layers()
         self.layers_changed.emit()
         self._emit_status()
 
     def _push_undo(self):
-        self._sync_active_layer_from_image()
         self._undo_stack.append({
             "image": self.image.copy(),
             "layers": self._snapshot_layers(),
             "active_layer_idx": self.active_layer_idx,
+            "selection": QRect(self._selection_rect),
         })
         if len(self._undo_stack) > 40:
             self._undo_stack.pop(0)
@@ -234,13 +257,15 @@ class PaintCanvas(QWidget):
             self.modified = state
             self.modified_changed.emit(state)
 
-    def _to_img_pt(self, pos):
+    def _to_img_pt(self, pos, clamp=True):
         x = int(pos.x() / self.zoom)
         y = int(pos.y() / self.zoom)
-        return QPoint(
-            max(0, min(self.image.width() - 1, x)),
-            max(0, min(self.image.height() - 1, y)),
-        )
+        if clamp:
+            return QPoint(
+                max(0, min(self.image.width() - 1, x)),
+                max(0, min(self.image.height() - 1, y)),
+            )
+        return QPoint(x, y)
 
     def undo(self):
         if self._xform_active:
@@ -252,6 +277,7 @@ class PaintCanvas(QWidget):
             "image": self.image.copy(),
             "layers": self._snapshot_layers(),
             "active_layer_idx": self.active_layer_idx,
+            "selection": QRect(self._selection_rect),
         })
         snap = self._undo_stack.pop()
         if isinstance(snap, dict):
@@ -271,6 +297,7 @@ class PaintCanvas(QWidget):
             "image": self.image.copy(),
             "layers": self._snapshot_layers(),
             "active_layer_idx": self.active_layer_idx,
+            "selection": QRect(self._selection_rect),
         })
         snap = self._redo_stack.pop()
         if isinstance(snap, dict):
@@ -298,6 +325,12 @@ class PaintCanvas(QWidget):
         if 0 <= self.active_layer_idx < len(self.layers):
             return self.layers[self.active_layer_idx]["image"]
         return self.image
+
+    def _apply_selection_clip(self, painter):
+        if not self._selection_rect.isNull():
+            r = self._selection_rect.normalized().intersected(self.image.rect())
+            if r.width() > 0 and r.height() > 0:
+                painter.setClipRect(r)
 
     def _finish_layer_edit(self):
         self.composite_layers()
@@ -367,9 +400,6 @@ class PaintCanvas(QWidget):
         "Darken": QPainter.CompositionMode.CompositionMode_Darken,
         "Lighten": QPainter.CompositionMode.CompositionMode_Lighten,
     }
-
-    def _sync_active_layer_from_image(self):
-        pass
 
     def composite_layers(self):
         if not self.layers:
@@ -498,7 +528,7 @@ class PaintCanvas(QWidget):
         if self._crop_mode or self._xform_active:
             return
         self._selection_rect = self.image.rect()
-        self.status_changed.emit(f"Selected all: {self.image.width()}x{self.image.height()}px (Press Ctrl+T to transform)")
+        self.status_changed.emit(f"Selected all: {self.image.width()}x{self.image.height()}px (Press V to move or Ctrl+T to transform)")
         self.update()
 
     def deselect(self):
@@ -523,7 +553,7 @@ class PaintCanvas(QWidget):
     def _emit_xform_status(self):
         r = self._xform_rect.normalized()
         self.status_changed.emit(
-            f"Transform | X:{r.x()} Y:{r.y()} W:{r.width()} H:{r.height()} Angle:{self._xform_angle:.1f}° | Enter: Apply, Esc: Cancel, Right-click: Options"
+            f"Transform | X:{r.x()} Y:{r.y()} W:{r.width()} H:{r.height()} Angle:{self._xform_angle:.1f}° | Enter: Apply, Esc: Cancel"
         )
 
     def _non_transparent_rect(self, img):
@@ -604,6 +634,7 @@ class PaintCanvas(QWidget):
         self._xform_flip_v = False
         self._xform_drag = None
         self.setFocus()
+        self.update_cursor()
         self.update()
         self._emit_xform_status()
 
@@ -647,6 +678,7 @@ class PaintCanvas(QWidget):
         self._selection_rect = QRect()
         self.composite_layers()
         self._mark_modified(True)
+        self.update_cursor()
         self._emit_status()
 
     def cancel_transform(self):
@@ -666,6 +698,7 @@ class PaintCanvas(QWidget):
             else:
                 self.image = snap
                 self._sync_size()
+        self.update_cursor()
         self.update()
         self._emit_status()
 
@@ -685,7 +718,6 @@ class PaintCanvas(QWidget):
         }
 
     def _show_xform_menu(self, global_pos):
-        from PyQt6.QtWidgets import QMenu
         menu = QMenu(self)
         act_fh = menu.addAction("Flip Horizontal")
         act_fv = menu.addAction("Flip Vertical")
@@ -721,7 +753,10 @@ class PaintCanvas(QWidget):
             return
         self.update()
         self._emit_xform_status()
+
     def start_crop_mode(self):
+        if self._xform_active:
+            self.apply_transform()
         if not self._selection_rect.isNull():
             r = self._selection_rect.normalized().intersected(self.image.rect())
             if r.width() >= 4 and r.height() >= 4:
@@ -734,6 +769,7 @@ class PaintCanvas(QWidget):
             self._crop_rect = QRect(cx, cy, cw, ch)
         self._crop_mode = True
         self._crop_drag_mode = None
+        self.update_cursor()
         self.update()
         self._emit_status()
 
@@ -746,6 +782,7 @@ class PaintCanvas(QWidget):
         self._crop_drag_mode = None
         if r.width() < 2 or r.height() < 2:
             self._crop_rect = QRect()
+            self.update_cursor()
             self.update()
             return
         self._push_undo()
@@ -755,12 +792,14 @@ class PaintCanvas(QWidget):
         self._selection_rect = QRect()
         self._crop_rect = QRect()
         self._sync_size()
+        self.update_cursor()
         self._mark_modified(True)
 
     def cancel_crop(self):
         self._crop_mode = False
         self._crop_drag_mode = None
         self._crop_rect = QRect()
+        self.update_cursor()
         self.update()
         self._emit_status()
 
@@ -827,6 +866,7 @@ class PaintCanvas(QWidget):
             self._xform_drag = None
             self.composite_layers()
             self._mark_modified(True)
+            self.update_cursor()
             self.status_changed.emit("Cut active element to clipboard")
             return
         self.copy_to_clipboard()
@@ -880,6 +920,7 @@ class PaintCanvas(QWidget):
         self._xform_drag = None
         self._selection_rect = QRect()
         self.setFocus()
+        self.update_cursor()
         self.update()
         self._emit_xform_status()
 
@@ -906,22 +947,49 @@ class PaintCanvas(QWidget):
 
     def _flood_fill(self, start_pt, fill_color):
         tgt = self._active_target_image()
+        bounds = tgt.rect()
+        if not self._selection_rect.isNull():
+            sel = self._selection_rect.normalized().intersected(bounds)
+            if sel.width() > 0 and sel.height() > 0:
+                bounds = sel
+        if not bounds.contains(start_pt):
+            return
         target_rgba = tgt.pixel(start_pt)
         replacement_rgba = fill_color.rgba()
         if target_rgba == replacement_rgba:
             return
-        w, h = tgt.width(), tgt.height()
-        q = deque([(start_pt.x(), start_pt.y())])
-        visited = set()
-        while q:
-            x, y = q.popleft()
-            if (x, y) in visited or x < 0 or y < 0 or x >= w or y >= h:
+        left_b, top_b, right_b, bottom_b = bounds.left(), bounds.top(), bounds.right(), bounds.bottom()
+        stack = [(start_pt.x(), start_pt.y())]
+        while stack:
+            x, y = stack.pop()
+            if y < top_b or y > bottom_b or x < left_b or x > right_b:
                 continue
             if tgt.pixel(x, y) != target_rgba:
                 continue
-            visited.add((x, y))
-            tgt.setPixel(x, y, replacement_rgba)
-            q.extend([(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)])
+            lx = x
+            while lx > left_b and tgt.pixel(lx - 1, y) == target_rgba:
+                lx -= 1
+            rx = x
+            while rx < right_b and tgt.pixel(rx + 1, y) == target_rgba:
+                rx += 1
+            span_above = False
+            span_below = False
+            for cx in range(lx, rx + 1):
+                tgt.setPixel(cx, y, replacement_rgba)
+                if y > top_b:
+                    match = tgt.pixel(cx, y - 1) == target_rgba
+                    if not span_above and match:
+                        stack.append((cx, y - 1))
+                        span_above = True
+                    elif span_above and not match:
+                        span_above = False
+                if y < bottom_b:
+                    match = tgt.pixel(cx, y + 1) == target_rgba
+                    if not span_below and match:
+                        stack.append((cx, y + 1))
+                        span_below = True
+                    elif span_below and not match:
+                        span_below = False
 
     def keyPressEvent(self, event):
         if self._crop_mode:
@@ -976,6 +1044,7 @@ class PaintCanvas(QWidget):
         if event.button() != Qt.MouseButton.LeftButton:
             return
         pt = self._to_img_pt(event.position())
+        pt_free = self._to_img_pt(event.position(), clamp=False)
 
         if self._crop_mode:
             self._crop_drag_mode = self._hit_crop_handle(pt)
@@ -989,16 +1058,16 @@ class PaintCanvas(QWidget):
             handles = self._xform_handles(r)
             hit = None
             for name, hpt in handles.items():
-                if abs(pt.x() - hpt.x()) <= pad and abs(pt.y() - hpt.y()) <= pad:
+                if abs(pt_free.x() - hpt.x()) <= pad and abs(pt_free.y() - hpt.y()) <= pad:
                     hit = name
                     break
             if hit:
                 self._xform_drag = hit
-            elif r.contains(pt):
+            elif r.contains(pt_free):
                 self._xform_drag = "move"
             else:
                 self._xform_drag = "rot"
-            self._xform_origin = QPointF(pt)
+            self._xform_origin = QPointF(pt_free)
             self._xform_orig_rect = QRect(self._xform_rect)
             self._xform_orig_angle = self._xform_angle
             return
@@ -1018,8 +1087,23 @@ class PaintCanvas(QWidget):
         if self.tool == "move":
             self._push_undo()
             self._move_drag = True
-            self._move_origin = pt
-            self._move_orig_img = self._active_target_image().copy()
+            self._move_origin = pt_free
+            tgt = self._active_target_image()
+            sel = self._selection_rect.normalized().intersected(tgt.rect()) if not self._selection_rect.isNull() else QRect()
+            if sel.width() >= 1 and sel.height() >= 1:
+                self._move_sel_mode = True
+                self._move_sel_orig_rect = QRect(sel)
+                self._move_sel_float = tgt.copy(sel)
+                base = tgt.copy()
+                cp = QPainter(base)
+                cp.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+                cp.fillRect(sel, Qt.GlobalColor.transparent)
+                cp.end()
+                self._move_sel_base = base
+            else:
+                self._move_sel_mode = False
+                self._move_orig_img = tgt.copy()
+            self.update_cursor()
             return
 
         if self.tool == "text":
@@ -1028,6 +1112,7 @@ class PaintCanvas(QWidget):
                 self._push_undo()
                 tgt = self._active_target_image()
                 p = QPainter(tgt)
+                self._apply_selection_clip(p)
                 p.setRenderHint(QPainter.RenderHint.Antialiasing)
                 p.setPen(self.pen_color)
                 p.setFont(QFont("Segoe UI", max(11, self.pen_size * 4), QFont.Weight.Bold))
@@ -1041,23 +1126,11 @@ class PaintCanvas(QWidget):
         self._last_pt = pt
         self._preview_rect = QRect(pt, pt)
 
-        if self.tool == "move" and self._move_drag:
-            dx = pt.x() - self._move_origin.x()
-            dy = pt.y() - self._move_origin.y()
-            moved = QImage(self._move_orig_img.width(), self._move_orig_img.height(), QImage.Format.Format_ARGB32)
-            moved.fill(Qt.GlobalColor.transparent)
-            p = QPainter(moved)
-            p.drawImage(dx, dy, self._move_orig_img)
-            p.end()
-            self.layers[self.active_layer_idx]["image"] = moved
-            self.composite_layers()
-            self.status_changed.emit(f"Moving '{self.layers[self.active_layer_idx]['name']}' ({dx:+d}, {dy:+d}px)")
-            return
-
         if self.tool in ("brush", "pencil", "eraser"):
             self._push_undo()
             tgt = self._active_target_image()
             p = QPainter(tgt)
+            self._apply_selection_clip(p)
             if self.tool != "pencil":
                 p.setRenderHint(QPainter.RenderHint.Antialiasing)
             if self.tool == "eraser":
@@ -1073,13 +1146,39 @@ class PaintCanvas(QWidget):
 
     def mouseMoveEvent(self, event):
         pt = self._to_img_pt(event.position())
+        pt_free = self._to_img_pt(event.position(), clamp=False)
         self._emit_status(pt)
+
+        if self.tool == "move" and self._move_drag:
+            dx = pt_free.x() - self._move_origin.x()
+            dy = pt_free.y() - self._move_origin.y()
+            if self._move_sel_mode:
+                moved = self._move_sel_base.copy()
+                dest = self._move_sel_orig_rect.translated(dx, dy)
+                p = QPainter(moved)
+                p.drawImage(dest.topLeft(), self._move_sel_float)
+                p.end()
+                self.layers[self.active_layer_idx]["image"] = moved
+                self._selection_rect = dest
+                self.composite_layers()
+                self.status_changed.emit(f"Moving selection ({dx:+d}, {dy:+d}px)")
+            else:
+                moved = QImage(self._move_orig_img.width(), self._move_orig_img.height(), QImage.Format.Format_ARGB32)
+                moved.fill(Qt.GlobalColor.transparent)
+                p = QPainter(moved)
+                p.drawImage(dx, dy, self._move_orig_img)
+                p.end()
+                self.layers[self.active_layer_idx]["image"] = moved
+                self.composite_layers()
+                self.status_changed.emit(f"Moving '{self.layers[self.active_layer_idx]['name']}' ({dx:+d}, {dy:+d}px)")
+            return
+
         if self._xform_active and self._xform_drag:
             mods = event.modifiers()
             keep_ratio = bool(mods & Qt.KeyboardModifier.ShiftModifier)
             from_center = bool(mods & Qt.KeyboardModifier.AltModifier)
-            dx = int(round(pt.x() - self._xform_origin.x()))
-            dy = int(round(pt.y() - self._xform_origin.y()))
+            dx = int(round(pt_free.x() - self._xform_origin.x()))
+            dy = int(round(pt_free.y() - self._xform_origin.y()))
             r = QRect(self._xform_orig_rect)
             ow, oh = max(1, r.width()), max(1, r.height())
             aspect = ow / oh
@@ -1090,7 +1189,7 @@ class PaintCanvas(QWidget):
             elif self._xform_drag == "rot":
                 c = QPointF(r.center())
                 a1 = math.degrees(math.atan2(self._xform_origin.y() - c.y(), self._xform_origin.x() - c.x()))
-                a2 = math.degrees(math.atan2(pt.y() - c.y(), pt.x() - c.x()))
+                a2 = math.degrees(math.atan2(pt_free.y() - c.y(), pt_free.x() - c.x()))
                 ang = self._xform_orig_angle + (a2 - a1)
                 if keep_ratio:
                     ang = round(ang / 15.0) * 15.0
@@ -1098,13 +1197,13 @@ class PaintCanvas(QWidget):
             else:
                 l, t, ri, b = r.left(), r.top(), r.right(), r.bottom()
                 if "l" in self._xform_drag:
-                    l = min(pt.x(), ri - 8)
+                    l = min(pt_free.x(), ri - 8)
                 if "r" in self._xform_drag:
-                    ri = max(pt.x(), l + 8)
+                    ri = max(pt_free.x(), l + 8)
                 if "t" in self._xform_drag:
-                    t = min(pt.y(), b - 8)
+                    t = min(pt_free.y(), b - 8)
                 if "b" in self._xform_drag:
-                    b = max(pt.y(), t + 8)
+                    b = max(pt_free.y(), t + 8)
 
                 if keep_ratio and self._xform_drag in ("tl", "tr", "bl", "br"):
                     nw = max(8, ri - l)
@@ -1134,6 +1233,7 @@ class PaintCanvas(QWidget):
             self.update()
             self._emit_xform_status()
             return
+
         if self._crop_mode and self._crop_drag_mode:
             dx = pt.x() - self._crop_drag_origin.x()
             dy = pt.y() - self._crop_drag_origin.y()
@@ -1162,11 +1262,13 @@ class PaintCanvas(QWidget):
                 self._crop_rect = QRect(self._crop_drag_origin, pt).normalized().intersected(img_r)
             self.update()
             return
+
         if not self._drawing:
             return
         if self.tool in ("brush", "pencil", "eraser"):
             tgt = self._active_target_image()
             p = QPainter(tgt)
+            self._apply_selection_clip(p)
             if self.tool != "pencil":
                 p.setRenderHint(QPainter.RenderHint.Antialiasing)
             if self.tool == "eraser":
@@ -1186,6 +1288,16 @@ class PaintCanvas(QWidget):
             self.update()
 
     def mouseReleaseEvent(self, event):
+        if self._move_drag and event.button() == Qt.MouseButton.LeftButton:
+            self._move_drag = False
+            self._move_sel_mode = False
+            self._move_sel_float = QImage()
+            self._move_sel_base = QImage()
+            self._move_orig_img = QImage()
+            self._mark_modified(True)
+            self.update_cursor()
+            self._emit_status()
+            return
         if self._xform_active and self._xform_drag and event.button() == Qt.MouseButton.LeftButton:
             self._xform_drag = None
             self.update()
@@ -1201,7 +1313,8 @@ class PaintCanvas(QWidget):
         pt = self._to_img_pt(event.position())
 
         if self.tool == "select":
-            self._selection_rect = QRect(self._start_pt, pt).normalized()
+            r = QRect(self._start_pt, pt).normalized()
+            self._selection_rect = r if (r.width() >= 2 and r.height() >= 2) else QRect()
             self._emit_status(pt)
             self.update()
             return
@@ -1210,6 +1323,7 @@ class PaintCanvas(QWidget):
             self._push_undo()
             tgt = self._active_target_image()
             p = QPainter(tgt)
+            self._apply_selection_clip(p)
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             p.setPen(QPen(self.pen_color, self.pen_size, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             if self.fill_shapes and self.tool in ("rect", "roundrect", "ellipse"):
@@ -1308,6 +1422,10 @@ class PaintCanvas(QWidget):
         p.end()
 
     def save_file(self, path=None):
+        if self._xform_active:
+            self.apply_transform()
+        if self._crop_mode:
+            self.cancel_crop()
         target = path or self.file_path
         if not target:
             return False
@@ -1327,7 +1445,7 @@ class ImageEditorContainer(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._tip_timer = QTimer(self)
         self._tip_timer.setSingleShot(True)
-        self._tip_timer.setInterval(2000)
+        self._tip_timer.setInterval(1200)
         self._tip_timer.timeout.connect(self._show_pending_tooltip)
         self._pending_tip_widget = None
         self._pending_tip_text = ""
@@ -1336,18 +1454,33 @@ class ImageEditorContainer(QWidget):
         self.canvas.modified_changed.connect(self.modificationChanged.emit)
         self.canvas.color_picked.connect(self._set_color)
 
-        # Direct widget-scoped shortcuts so Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y, Ctrl+C/V, Delete always fire on image tabs
+        # Widget-scoped shortcuts
         self._bind_shortcut("Ctrl+Y", self.canvas.redo)
         self._bind_shortcut("Ctrl+Alt+Z", self.canvas.undo)
         self._bind_shortcut("Ctrl+X", self.canvas.cut_to_clipboard)
         self._bind_shortcut("Ctrl+C", self.canvas.copy_to_clipboard)
         self._bind_shortcut("Ctrl+V", self.canvas.paste_from_clipboard)
         self._bind_shortcut("Delete", self.canvas.clear_selection)
-        self._bind_shortcut("Escape", self._clear_selection)
+        self._bind_shortcut("Escape", self._on_escape)
         self._bind_shortcut("Ctrl+A", self.canvas.select_all)
         self._bind_shortcut("Ctrl+D", self.canvas.deselect)
-        self._bind_shortcut("V", lambda: self._select_tool("move"))
         self._bind_shortcut("Ctrl+T", self.canvas.start_transform)
+        self._bind_shortcut("Ctrl+=", lambda: self.canvas.set_zoom(self.canvas.zoom + 0.2))
+        self._bind_shortcut("Ctrl+-", lambda: self.canvas.set_zoom(self.canvas.zoom - 0.2))
+        self._bind_shortcut("Ctrl+0", lambda: self.canvas.set_zoom(1.0))
+
+        # Single-key tool shortcuts
+        self._bind_shortcut("V", lambda: self._select_tool("move"))
+        self._bind_shortcut("M", lambda: self._select_tool("select"))
+        self._bind_shortcut("B", lambda: self._select_tool("brush"))
+        self._bind_shortcut("P", lambda: self._select_tool("pencil"))
+        self._bind_shortcut("E", lambda: self._select_tool("eraser"))
+        self._bind_shortcut("G", lambda: self._select_tool("fill"))
+        self._bind_shortcut("I", lambda: self._select_tool("picker"))
+        self._bind_shortcut("T", lambda: self._select_tool("text"))
+        self._bind_shortcut("C", self.canvas.start_crop_mode)
+        self._bind_shortcut("[", lambda: self._adjust_size(-2))
+        self._bind_shortcut("]", lambda: self._adjust_size(2))
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -1362,19 +1495,19 @@ class ImageEditorContainer(QWidget):
 
         self.tool_buttons = {}
         tools = [
-            ("move", "Move", "Move Tool (V) — Drag to move active layer"),
-            ("select", "Select", "Rectangular selection marquee"),
-            ("brush", "Brush", "Smooth freehand brush"),
-            ("pencil", "Pencil", "1px crisp pixel pencil"),
+            ("move", "Move (V)", "Drag to move selected area or active layer"),
+            ("select", "Select (M)", "Rectangular selection marquee"),
+            ("brush", "Brush (B)", "Smooth freehand brush"),
+            ("pencil", "Pencil (P)", "1px crisp pixel pencil"),
             ("line", "Line", "Straight line segment"),
             ("arrow", "Arrow", "Directional arrow line"),
             ("rect", "Rectangle", "Rectangle shape"),
             ("roundrect", "Rounded Rect", "Rounded rectangle shape"),
             ("ellipse", "Circle / Ellipse", "Ellipse or circle shape"),
-            ("text", "Text", "Place text on canvas"),
-            ("fill", "Bucket Fill", "Flood-fill contiguous area"),
-            ("eraser", "Eraser", "Erase to transparent"),
-            ("picker", "Color Picker", "Sample color from image"),
+            ("text", "Text (T)", "Place text on canvas"),
+            ("fill", "Bucket Fill (G)", "Flood-fill contiguous area"),
+            ("eraser", "Eraser (E)", "Erase to transparent"),
+            ("picker", "Color Picker (I)", "Sample color from image"),
         ]
         for tid, label, desc in tools:
             btn = QPushButton()
@@ -1433,9 +1566,9 @@ class ImageEditorContainer(QWidget):
         tb2.addWidget(self.color_btn)
 
         actions = [
-            ("undo", "Undo (Ctrl+Alt+Z)", self.canvas.undo),
+            ("undo", "Undo (Ctrl+Z)", self.canvas.undo),
             ("redo", "Redo (Ctrl+Shift+Z)", self.canvas.redo),
-            ("crop_box", "Crop Box — Show adjustable crop frame", self.canvas.start_crop_mode),
+            ("crop_box", "Crop Box (C) — Show adjustable crop frame", self.canvas.start_crop_mode),
             ("apply_crop", "Apply Crop (Enter)", self.canvas.apply_crop),
             ("cancel_crop", "Cancel Crop (Esc)", self.canvas.cancel_crop),
             ("transform", "Free Transform (Ctrl+T) — Move, scale, rotate selection or layer", self.canvas.start_transform),
@@ -1448,10 +1581,11 @@ class ImageEditorContainer(QWidget):
             ("flip_v", "Flip Vertical", lambda: self.canvas.flip(False)),
             ("gray", "Grayscale", self.canvas.apply_grayscale),
             ("invert", "Invert Colors", self.canvas.apply_invert),
-            ("zoom_out", "Zoom Out", lambda: self.canvas.set_zoom(self.canvas.zoom - 0.2)),
-            ("zoom_100", "Reset Zoom (100%)", lambda: self.canvas.set_zoom(1.0)),
-            ("zoom_in", "Zoom In", lambda: self.canvas.set_zoom(self.canvas.zoom + 0.2)),
+            ("zoom_out", "Zoom Out (Ctrl+-)", lambda: self.canvas.set_zoom(self.canvas.zoom - 0.2)),
+            ("zoom_100", "Reset Zoom 100% (Ctrl+0)", lambda: self.canvas.set_zoom(1.0)),
+            ("zoom_in", "Zoom In (Ctrl+=)", lambda: self.canvas.set_zoom(self.canvas.zoom + 0.2)),
         ]
+
         def _add_sep():
             sep = QWidget()
             sep.setFixedSize(1, 18)
@@ -1480,7 +1614,7 @@ class ImageEditorContainer(QWidget):
 
         tb2.addStretch(1)
         self.info_lbl = QLabel(f"{self.canvas.image.width()}x{self.canvas.image.height()}px  |  Zoom 100%")
-        self.info_lbl.setFixedWidth(215)
+        self.info_lbl.setMinimumWidth(215)
         self.info_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.info_lbl.setStyleSheet("color: #8F908A; font-size: 11px;")
         self.canvas.status_changed.connect(self.info_lbl.setText)
@@ -1501,7 +1635,7 @@ class ImageEditorContainer(QWidget):
         scroll.setWidget(self.canvas)
         body.addWidget(scroll, 1)
 
-        # Layers panel (Photoshop-style top-to-bottom stack)
+        # Layers panel
         self.layers_panel = QWidget()
         self.layers_panel.setFixedWidth(210)
         self.layers_panel.setStyleSheet("background-color: #1E1F1C; border-left: 1px solid #3E3D32;")
@@ -1574,16 +1708,24 @@ class ImageEditorContainer(QWidget):
         layout.addLayout(body, 1)
         self.canvas.layers_changed.connect(self._refresh_layers_ui)
         self._refresh_layers_ui()
+        self._update_toolbar_context()
 
     def _bind_shortcut(self, key_seq, callback):
         sc = QShortcut(QKeySequence(key_seq), self)
         sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         sc.activated.connect(callback)
 
-    def _clear_selection(self):
-        self.canvas._selection_rect = QRect()
-        self.canvas.update()
-        self.canvas._emit_status()
+    def _adjust_size(self, delta):
+        self.size_spin.setValue(max(1, min(80, self.size_spin.value() + delta)))
+
+    def _on_escape(self):
+        if self.canvas._crop_mode:
+            self.canvas.cancel_crop()
+            return
+        if self.canvas._xform_active:
+            self.canvas.cancel_transform()
+            return
+        self.canvas.deselect()
 
     @property
     def file_path(self):
@@ -1605,6 +1747,7 @@ class ImageEditorContainer(QWidget):
         self.canvas.tool = tool_id
         for tid, btn in self.tool_buttons.items():
             btn.setChecked(tid == tool_id)
+        self.canvas.update_cursor()
         self._update_toolbar_context()
 
     def _update_toolbar_context(self):
@@ -1638,6 +1781,7 @@ class ImageEditorContainer(QWidget):
         col = QColorDialog.getColor(self.canvas.pen_color, self, "Select Brush Color")
         if col.isValid():
             self._set_color(col)
+
     def layers(self):
         return self.canvas.layers
 
@@ -1698,7 +1842,12 @@ class ImageEditorContainer(QWidget):
             self.opacity_lbl.setText(f"Opacity: {val}%")
             self.canvas.composite_layers()
             self.canvas._mark_modified(True)
-            self._refresh_layers_ui()
+            row = (len(self.canvas.layers) - 1) - idx
+            it = self.layer_list.item(row)
+            if it is not None:
+                self.layer_list.blockSignals(True)
+                it.setText(f"{self.canvas.layers[idx]['name']} ({val}%)")
+                self.layer_list.blockSignals(False)
 
     def _on_layer_blend_changed(self, mode):
         idx = self.canvas.active_layer_idx

@@ -16,7 +16,6 @@ if not os.path.exists(BRAIN_FILE) and os.path.isfile(_LEGACY_BRAIN_FILE):
     except OSError:
         pass
 
-# Base language snippets (Shift+Tab expansion)
 SNIPPETS = {
     "php": {
         "php": "<?php\n    $0\n?>",
@@ -74,7 +73,6 @@ SNIPPETS = {
     },
 }
 
-# Sleeping framework snippets (only awaken when framework is detected in project/file)
 FRAMEWORK_SNIPPETS = {
     "wordpress": {
         "html": "<!DOCTYPE html>\n<html <?php language_attributes(); ?>>\n<head>\n    <meta charset=\"<?php bloginfo( 'charset' ); ?>\">\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n    <?php wp_head(); ?>\n</head>\n<body <?php body_class(); ?>>\n<?php wp_body_open(); ?>\n    $0\n<?php wp_footer(); ?>\n</body>\n</html>",
@@ -157,7 +155,6 @@ STDLIB_COMPLETIONS = {
     "json": ["true", "false", "null"],
 }
 
-# Sleeping framework corpora & completions (dormant until awakened by project/file context)
 SLEEPING_FRAMEWORKS = {
     "wordpress": {
         "completions": [
@@ -390,7 +387,9 @@ def tokenize_code(text):
 
 
 class NeuralCodeBrain:
-    """Pre-trained multi-language neural engine with sleeping framework brains."""
+    """Pre-trained multi-language neural engine with sleeping framework & error packages."""
+
+    ERROR_PACKAGES = ("php", "python", "javascript", "css", "html", "json", "cpp")
 
     def __init__(self, brain_path=BRAIN_FILE):
         self.brain_path = brain_path
@@ -406,6 +405,7 @@ class NeuralCodeBrain:
         self.models = {}
         self.framework_models = {}
         self.workspace_frameworks = set()
+        self.active_error_packages = []
         self.load_or_init()
 
     def _empty_lang_model(self):
@@ -426,7 +426,6 @@ class NeuralCodeBrain:
                 model_dict["trigrams"][tg] = model_dict["trigrams"].get(tg, 0) + 1
 
     def load_or_init(self):
-        # Always build sleeping framework models in memory
         for fw, pack in FRAMEWORK_SNIPPETS.items():
             fm = self._empty_lang_model()
             fw_data = SLEEPING_FRAMEWORKS.get(fw, {})
@@ -456,7 +455,6 @@ class NeuralCodeBrain:
             pass
 
     def scan_workspace_frameworks(self, folder_paths):
-        """Silently detects frameworks from workspace folders without bothering the user."""
         detected = set()
         for folder in folder_paths:
             if not folder or not os.path.isdir(folder):
@@ -485,7 +483,6 @@ class NeuralCodeBrain:
         return sorted(detected)
 
     def detect_active_frameworks(self, text, file_path=None):
-        """Wakes up sleeping framework knowledge dynamically based on open file + workspace."""
         active = set(self.workspace_frameworks)
         fp = (file_path or "").lower().replace("\\", "/")
         sample = text[:3000]
@@ -510,6 +507,58 @@ class NeuralCodeBrain:
             active.add("django")
 
         return active
+
+    def detect_active_error_packages(self, text, lang="plain", file_path=None):
+        packages = []
+        if not text or not text.strip():
+            self.active_error_packages = []
+            return packages
+
+        lang = (lang or "plain").lower()
+        ext = os.path.splitext(file_path)[1].lower() if file_path else ""
+
+        has_php_tags = bool(re.search(r"<\?(?:php|=|\s)", text))
+        if has_php_tags:
+            packages.append("php")
+
+        if lang == "python" or ext == ".py":
+            packages.append("python")
+        elif not has_php_tags and re.search(r"(?m)^\s*(def\s+\w+\s*\(|class\s+\w+.*:|from\s+\w+\s+import\s+|import\s+\w+)", text):
+            packages.append("python")
+
+        stripped = text.strip()
+        if lang == "json" or ext == ".json":
+            packages.append("json")
+        elif not has_php_tags and ((stripped.startswith("{") and stripped.endswith("}")) or (stripped.startswith("[") and stripped.endswith("]"))):
+            if re.search(r'"[^"]+"\s*:', stripped):
+                packages.append("json")
+
+        if lang == "css" or ext in (".css", ".scss", ".less"):
+            packages.append("css")
+        elif re.search(r"<style\b[^>]*>", text, re.I):
+            packages.append("css")
+
+        if lang == "javascript" or ext in (".js", ".ts", ".jsx", ".tsx"):
+            packages.append("javascript")
+        elif re.search(r"<script\b[^>]*>", text, re.I):
+            packages.append("javascript")
+
+        if lang in ("html", "xml") or ext in (".html", ".htm", ".xml"):
+            packages.append("html")
+        elif has_php_tags and re.search(r"<(?:!DOCTYPE|html|head|body|div|section|header|footer|main|nav|form|table|ul|ol|p|a|span|h[1-6])\b", text, re.I):
+            packages.append("html")
+
+        if lang == "cpp" or ext in (".c", ".cpp", ".h", ".hpp", ".java", ".cs"):
+            packages.append("cpp")
+
+        seen = set()
+        ordered = []
+        for p in packages:
+            if p not in seen:
+                seen.add(p)
+                ordered.append(p)
+        self.active_error_packages = ordered
+        return ordered
 
     def register_language(self, name, extensions, tokens, pairs=None):
         name = name.lower()
@@ -542,13 +591,11 @@ class NeuralCodeBrain:
         resolved = self.lang_for_file(file_path, lang)
         active_fws = self.detect_active_frameworks(text, file_path)
 
-        # 1. Check awakened sleeping framework snippets first
         for fw in active_fws:
             fw_snips = FRAMEWORK_SNIPPETS.get(fw, {})
             if trig in fw_snips:
                 return fw_snips[trig]
 
-        # 2. Check base language snippets
         search_order = [resolved]
         if resolved == "php":
             search_order.append("html")
@@ -603,7 +650,6 @@ class NeuralCodeBrain:
         if resolved_lang == "php":
             vocab.update(STDLIB_COMPLETIONS.get("html", []))
 
-        # Merge awakened framework vocabularies dynamically
         active_fm_list = []
         for fw in active_fws:
             fw_pack = SLEEPING_FRAMEWORKS.get(fw, {})
@@ -656,17 +702,19 @@ class NeuralCodeBrain:
         scored.sort(key=lambda x: (-x[0], len(x[1])))
         return [c for _, c in scored[:limit]]
 
-    def detect_anomalies(self, lang, text):
-        if lang not in self.models:
+    def detect_anomalies(self, lang, text, active_packages=None):
+        packages = active_packages if active_packages is not None else self.detect_active_error_packages(text, lang)
+        if not packages:
             return []
         anomalies = []
         for line_no, line in enumerate(text.splitlines(), 1):
             s = line.strip()
             if not s or s.startswith(("//", "#", "/*", "*", "<!--")):
                 continue
-            if re.search(r"(;;|===\s*;)", s) and "for" not in s:
-                anomalies.append((line_no, f"Neural Anomaly: unusual token sequence in '{s[:40]}'"))
-            if lang == "php" and "<?php" in s and "?>" in s:
+            if any(p in packages for p in ("php", "javascript", "cpp")):
+                if re.search(r"(;;|===\s*;)", s) and "for" not in s:
+                    anomalies.append((line_no, f"Neural Anomaly: unusual token sequence in '{s[:40]}'"))
+            if "php" in packages and "<?php" in s and "?>" in s:
                 inner = s.split("<?php", 1)[1].split("?>", 1)[0].strip()
                 if inner and not inner.startswith(("#", "//", "/*")):
                     if not inner.endswith((";", "{", "}", ":")):

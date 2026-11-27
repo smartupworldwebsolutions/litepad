@@ -3,6 +3,7 @@ import shutil
 from PyQt6.QtCore import Qt, QPoint, QSize, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap, QStandardItem, QStandardItemModel
 from PyQt6.QtWidgets import (
+    QDialog,
     QFileDialog,
     QHBoxLayout,
     QInputDialog,
@@ -20,6 +21,78 @@ ROLE_PATH = Qt.ItemDataRole.UserRole + 1
 ROLE_IS_DIR = Qt.ItemDataRole.UserRole + 2
 ROLE_IS_ROOT = Qt.ItemDataRole.UserRole + 3
 ROLE_LOADED = Qt.ItemDataRole.UserRole + 4
+ROLE_IS_EMPTY_PLACEHOLDER = Qt.ItemDataRole.UserRole + 5
+
+
+class ConfirmDeleteDialog(QDialog):
+    def __init__(self, target_path, is_dir, parent=None):
+        super().__init__(parent)
+        kind_label = "Folder" if is_dir else "File"
+        name = os.path.basename(target_path) or target_path
+        self.setWindowTitle(f"Delete {kind_label}")
+        self.setMinimumWidth(400)
+        self.setStyleSheet("""
+            QDialog {
+                background-color: #272822;
+                color: #F8F8F2;
+            }
+            QLabel {
+                color: #F8F8F2;
+                font-size: 12px;
+            }
+        """)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
+
+        title_lbl = QLabel(f"Delete {kind_label.lower()} '{name}'?")
+        title_lbl.setStyleSheet("font-size: 14px; font-weight: bold; color: #FFFFFF;")
+        layout.addWidget(title_lbl)
+
+        path_lbl = QLabel(target_path)
+        path_lbl.setWordWrap(True)
+        path_lbl.setStyleSheet(
+            "background-color: #1E1F1C; color: #A6A89E; font-family: Consolas, monospace; "
+            "font-size: 11px; padding: 6px 8px; border-radius: 3px;"
+        )
+        layout.addWidget(path_lbl)
+
+        warn_text = (
+            "This folder and everything inside it will be permanently deleted."
+            if is_dir
+            else "This file will be permanently deleted from disk."
+        )
+        warn_lbl = QLabel(warn_text)
+        warn_lbl.setWordWrap(True)
+        warn_lbl.setStyleSheet("color: #CFCFC2; font-size: 12px;")
+        layout.addWidget(warn_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 6, 0, 0)
+        btn_row.setSpacing(8)
+        btn_row.addStretch(1)
+
+        btn_cancel = QPushButton("Cancel")
+        btn_cancel.setStyleSheet(
+            "QPushButton { background-color: #3E3D32; color: #F8F8F2; padding: 6px 14px; "
+            "border-radius: 3px; border: 1px solid #555550; }"
+            "QPushButton:hover { background-color: #4E4D42; }"
+        )
+        btn_cancel.clicked.connect(self.reject)
+
+        btn_delete = QPushButton("Delete")
+        btn_delete.setDefault(True)
+        btn_delete.setStyleSheet(
+            "QPushButton { background-color: #A6264B; color: #FFFFFF; font-weight: bold; "
+            "padding: 6px 16px; border-radius: 3px; border: none; }"
+            "QPushButton:hover { background-color: #C42D58; }"
+        )
+        btn_delete.clicked.connect(self.accept)
+
+        btn_row.addWidget(btn_cancel)
+        btn_row.addWidget(btn_delete)
+        layout.addLayout(btn_row)
 
 
 class IconFactory:
@@ -98,6 +171,38 @@ class CompactRowDelegate(QStyledItemDelegate):
         return sz
 
 
+class SidebarTreeView(QTreeView):
+    dir_toggled = pyqtSignal(object)
+    file_activated = pyqtSignal(object)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            idx = self.indexAt(event.pos())
+            if idx.isValid():
+                self.setCurrentIndex(idx)
+                item = self.model().itemFromIndex(idx) if self.model() else None
+                if item and item.data(ROLE_IS_DIR) and not item.data(ROLE_IS_EMPTY_PLACEHOLDER):
+                    self.dir_toggled.emit(idx)
+                    event.accept()
+                    return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            idx = self.indexAt(event.pos())
+            if idx.isValid():
+                item = self.model().itemFromIndex(idx) if self.model() else None
+                if item and item.data(ROLE_IS_DIR) and not item.data(ROLE_IS_EMPTY_PLACEHOLDER):
+                    self.dir_toggled.emit(idx)
+                    event.accept()
+                    return
+                if item and not item.data(ROLE_IS_DIR) and not item.data(ROLE_IS_EMPTY_PLACEHOLDER):
+                    self.file_activated.emit(idx)
+                    event.accept()
+                    return
+        super().mouseDoubleClickEvent(event)
+
+
 class SidebarWidget(QWidget):
     """Sublime-standard single unified lazy-loaded folder tree."""
 
@@ -113,7 +218,6 @@ class SidebarWidget(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        # Header bar matching Sublime Text's FOLDERS header
         top_bar = QWidget()
         top_bar.setStyleSheet("background-color: #1E1F1C;")
         tb_layout = QHBoxLayout(top_bar)
@@ -135,7 +239,7 @@ class SidebarWidget(QWidget):
         layout.addWidget(top_bar)
 
         self.model = QStandardItemModel(self)
-        self.tree = QTreeView(self)
+        self.tree = SidebarTreeView(self)
         self.tree.setModel(self.model)
         self.tree.setHeaderHidden(True)
         self.tree.setIndentation(12)
@@ -148,6 +252,7 @@ class SidebarWidget(QWidget):
         self.tree.setEditTriggers(QTreeView.EditTrigger.NoEditTriggers)
         self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.setViewportMargins(8, 2, 4, 8)
         self.tree.setStyleSheet("""
             QTreeView {
                 outline: 0;
@@ -155,7 +260,6 @@ class SidebarWidget(QWidget):
                 border: none;
                 color: #CCCCCC;
                 font-size: 12px;
-                padding: 2px 4px 8px 8px;
             }
             QTreeView::item {
                 height: 22px;
@@ -171,7 +275,8 @@ class SidebarWidget(QWidget):
             }
         """)
 
-        self.tree.expanded.connect(self._on_expanded)
+        self.tree.dir_toggled.connect(self._toggle_dir_index)
+        self.tree.file_activated.connect(self._open_file_index)
         self.tree.clicked.connect(self._on_clicked)
         self.tree.doubleClicked.connect(self._on_double_clicked)
         self.tree.customContextMenuRequested.connect(self._show_context_menu)
@@ -186,6 +291,13 @@ class SidebarWidget(QWidget):
         if folder:
             self.add_folder(folder, emit_signal=True)
 
+    def _make_empty_placeholder(self):
+        placeholder = QStandardItem("")
+        placeholder.setEnabled(False)
+        placeholder.setSelectable(False)
+        placeholder.setData(True, ROLE_IS_EMPTY_PLACEHOLDER)
+        return placeholder
+
     def _make_item(self, path, is_dir, is_root=False):
         name = os.path.basename(path) or path
         item = QStandardItem(self.icons.for_path(path, is_dir), name)
@@ -193,30 +305,36 @@ class SidebarWidget(QWidget):
         item.setData(is_dir, ROLE_IS_DIR)
         item.setData(is_root, ROLE_IS_ROOT)
         item.setData(False, ROLE_LOADED)
+        item.setData(False, ROLE_IS_EMPTY_PLACEHOLDER)
         if is_root:
             f = item.font()
             f.setBold(True)
             item.setFont(f)
             item.setForeground(QColor("#F8F8F2"))
         if is_dir:
-            # Dummy placeholder so Qt draws the expand arrow immediately without scanning disk
-            item.appendRow(QStandardItem(""))
+            item.appendRow(self._make_empty_placeholder())
         return item
 
     def _populate_children(self, dir_item):
         if dir_item.data(ROLE_LOADED):
             return
-        dir_item.removeRows(0, dir_item.rowCount())
         dir_item.setData(True, ROLE_LOADED)
         dir_path = dir_item.data(ROLE_PATH)
         try:
-            entries = list(os.scandir(dir_path))
+            with os.scandir(dir_path) as it:
+                entries = list(it)
         except OSError:
+            dir_item.removeRows(0, dir_item.rowCount())
+            dir_item.appendRow(self._make_empty_placeholder())
             return
 
-        # Directories first (alphabetical), then files (alphabetical) — exact Sublime order
         dirs = sorted([e for e in entries if e.is_dir(follow_symlinks=False)], key=lambda e: e.name.lower())
         files = sorted([e for e in entries if not e.is_dir(follow_symlinks=False)], key=lambda e: e.name.lower())
+
+        dir_item.removeRows(0, dir_item.rowCount())
+        if not dirs and not files:
+            dir_item.appendRow(self._make_empty_placeholder())
+            return
 
         for d in dirs:
             dir_item.appendRow(self._make_item(d.path, is_dir=True, is_root=False))
@@ -237,6 +355,7 @@ class SidebarWidget(QWidget):
         self.root_paths.append(norm)
         root_item = self._make_item(norm, is_dir=True, is_root=True)
         self.model.appendRow(root_item)
+        self._populate_children(root_item)
         self.tree.expand(root_item.index())
         if emit_signal:
             self.folders_changed.emit(self.folder_paths)
@@ -247,32 +366,52 @@ class SidebarWidget(QWidget):
         self.model.removeRow(root_item.row())
         self.folders_changed.emit(self.folder_paths)
 
-    def _on_expanded(self, index):
+    def _toggle_dir_index(self, index):
+        if not index.isValid():
+            return
         item = self.model.itemFromIndex(index)
-        if item and item.data(ROLE_IS_DIR):
-            self._populate_children(item)
+        if not item or not item.data(ROLE_IS_DIR) or item.data(ROLE_IS_EMPTY_PLACEHOLDER):
+            return
+        self._populate_children(item)
+        if self.tree.isExpanded(index):
+            self.tree.collapse(index)
+        else:
+            self.tree.expand(index)
+
+    def _open_file_index(self, index):
+        if not index.isValid():
+            return
+        item = self.model.itemFromIndex(index)
+        if not item or item.data(ROLE_IS_EMPTY_PLACEHOLDER) or item.data(ROLE_IS_DIR):
+            return
+        path = item.data(ROLE_PATH)
+        if path and os.path.isfile(path):
+            self.file_opened.emit(path)
 
     def _on_clicked(self, index):
+        if not index.isValid():
+            return
         item = self.model.itemFromIndex(index)
-        if item and item.data(ROLE_IS_DIR):
-            if self.tree.isExpanded(index):
-                self.tree.collapse(index)
-            else:
-                self.tree.expand(index)
+        if not item or item.data(ROLE_IS_EMPTY_PLACEHOLDER):
+            return
+        if item.data(ROLE_IS_DIR):
+            self._toggle_dir_index(index)
 
     def _on_double_clicked(self, index):
+        if not index.isValid():
+            return
         item = self.model.itemFromIndex(index)
-        if item and not item.data(ROLE_IS_DIR):
-            path = item.data(ROLE_PATH)
-            if path and os.path.isfile(path):
-                self.file_opened.emit(path)
+        if not item or item.data(ROLE_IS_EMPTY_PLACEHOLDER):
+            return
+        if not item.data(ROLE_IS_DIR):
+            self._open_file_index(index)
 
     def _show_context_menu(self, pos):
         index = self.tree.indexAt(pos)
         item = self.model.itemFromIndex(index) if index.isValid() else None
 
         menu = QMenu(self)
-        if not item:
+        if not item or item.data(ROLE_IS_EMPTY_PLACEHOLDER):
             act_add = menu.addAction("Add Folder to Project...")
             chosen = menu.exec(self.tree.viewport().mapToGlobal(pos))
             if chosen == act_add:
@@ -325,11 +464,8 @@ class SidebarWidget(QWidget):
                     if item.parent():
                         self._refresh_dir_item(item.parent())
             elif chosen == act_delete and not is_root:
-                reply = QMessageBox.question(
-                    self, "Delete", f"Delete '{os.path.basename(target)}'?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-                )
-                if reply == QMessageBox.StandardButton.Yes:
+                dlg = ConfirmDeleteDialog(target, is_dir, self)
+                if dlg.exec() == QDialog.DialogCode.Accepted:
                     if is_dir:
                         shutil.rmtree(target)
                     else:
