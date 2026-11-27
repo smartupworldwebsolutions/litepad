@@ -25,6 +25,9 @@ Last updated: 2026-11-27 (initial status, written from a full read of the code a
 4. Neural brain file is written during folder training; large folders capped (250 files for training, 12,000 for index) — behaviour on huge folders untested.
 5. `git_gutter` shells out to `git` with a 1.5 s timeout; if git is not installed the gutter is silently empty (fine, but document it).
 
+## Store account status
+- 2026-11-27: Partner Center product "litepad" created (In draft). Identity values saved in `docs/blueprint/09-store-release.md`. Submission not started.
+
 ## Decisions
 - 2026-11-27: Repo created at github.com/smartupworldwebsolutions/litepad, branch `main`. `session.json` untracked and ignored. `settings.json` stays tracked as default config.
 - 2026-11-27: Target = Microsoft Store, publisher name "Smartupworld".

@@ -4,6 +4,14 @@ Last checked against code: 2026-11-27 (commit b5460df). This is a PLAN: nothing 
 ## Goal
 Publish LitePad on the Microsoft Store, publisher shown as "Smartupworld".
 
+## Store identity (from Partner Center, product "litepad", status: In draft, type: MSIX or PWA app, read 2026-11-27)
+Public identifiers, not secrets. Use them in `AppxManifest.xml`. Re-check against Partner Center > Product Identity before building (read from a screenshot).
+- Package/Identity/Name: `Smartupworld.litepad`
+- Package/Identity/Publisher: `CN=A10ED12C-0499-4FBE-8193-87C74DAFC0BB`
+- Package/Properties/PublisherDisplayName: `Smartupworld`
+- Store ID: `9PNHCVLL0KKX` (Store link works only after the product is live)
+- App name "litepad" is already reserved in Partner Center (this closes the name-reservation item below).
+
 ## Blocker 1 — where files are written (must fix first)
 Today these are written beside the program files: `settings.json`, `keybindings.json`, `session.json`, `litepad_brain.json`, and plugins are read from `Packages/`. In a Store (MSIX) install the program folder is read-only, so saves fail silently.
 Fix: create one helper `user_data_dir()` returning `%LOCALAPPDATA%\LitePad\` (create if missing); use it in `litepad.py` (3 constants) and `neural_engine.py` (`BRAIN_FILE`); on first run copy defaults from the program folder; keep `Packages/` (bundled) plus a user `Packages/` in the data dir.
