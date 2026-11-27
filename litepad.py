@@ -39,10 +39,27 @@ from project_search import ProjectSearchPanel
 from image_editor import ImageEditorContainer, is_image_file
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-KEYBINDINGS_FILE = os.path.join(BASE_DIR, "keybindings.json")
-SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
-SESSION_FILE = os.path.join(BASE_DIR, "session.json")
+LOCAL_APP_DATA = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+DATA_DIR = os.path.join(LOCAL_APP_DATA, "LitePad")
+os.makedirs(DATA_DIR, exist_ok=True)
+
+KEYBINDINGS_FILE = os.path.join(DATA_DIR, "keybindings.json")
+SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
+SESSION_FILE = os.path.join(DATA_DIR, "session.json")
 PACKAGES_DIR = os.path.join(BASE_DIR, "Packages")
+
+for _legacy_name, _target_path in (
+    ("keybindings.json", KEYBINDINGS_FILE),
+    ("settings.json", SETTINGS_FILE),
+    ("session.json", SESSION_FILE),
+):
+    _legacy_path = os.path.join(BASE_DIR, _legacy_name)
+    if not os.path.exists(_target_path) and os.path.isfile(_legacy_path):
+        try:
+            with open(_legacy_path, "r", encoding="utf-8") as _src, open(_target_path, "w", encoding="utf-8") as _dst:
+                _dst.write(_src.read())
+        except OSError:
+            pass
 
 SCI_SETMARGINLEFT = 2155
 SCI_SETMARGINRIGHT = 2157
@@ -89,7 +106,7 @@ DEFAULT_HOTKEYS = {
     "close_tab": "Ctrl+W",
     "undo": "Ctrl+Z",
     "redo": "Ctrl+Shift+Z",
-    "duplicate_line": "Ctrl+D",
+    "duplicate_line": "Ctrl+Shift+D",
     "delete_line": "Ctrl+Shift+K",
     "move_line_up": "Ctrl+Shift+Up",
     "move_line_down": "Ctrl+Shift+Down",
@@ -100,7 +117,7 @@ DEFAULT_HOTKEYS = {
     "format_code": "Ctrl+Alt+F",
     "find_replace": "Ctrl+F",
     "find_in_files": "Ctrl+Shift+F",
-    "select_next": "Alt+D",
+    "select_next": "Ctrl+D",
     "neural_complete": "Ctrl+Space",
     "goto_anything": "Ctrl+P",
     "goto_symbol": "Ctrl+R",
@@ -511,6 +528,8 @@ class CodeEditor(QsciScintilla):
         self.endUndoAction()
 
     def select_next_occurrence(self):
+        self.SendScintilla(SCI_SETMULTIPLESELECTION, 1)
+        self.SendScintilla(SCI_SETMULTIPASTE, 1)
         text_bytes = self.text().encode("utf-8")
         if not self.hasSelectedText():
             line, col = self.getCursorPosition()
@@ -518,7 +537,10 @@ class CodeEditor(QsciScintilla):
             if not word:
                 return
             line_str = self.text(line)
-            start = line_str.rfind(word, 0, col + len(word))
+            search_from = max(0, col - len(word))
+            start = line_str.find(word, search_from)
+            if start == -1:
+                start = line_str.find(word)
             if start != -1:
                 self.setSelection(line, start, line, start + len(word))
             return
@@ -526,13 +548,29 @@ class CodeEditor(QsciScintilla):
         sel_text = self.selectedText().encode("utf-8")
         if not sel_text:
             return
-        count = self.SendScintilla(SCI_GETSELECTIONS)
-        last_end = max(self.SendScintilla(SCI_GETSELECTIONNEND, i) for i in range(count))
-        next_pos = text_bytes.find(sel_text, last_end)
-        if next_pos == -1:
-            next_pos = text_bytes.find(sel_text, 0)
-        if next_pos != -1:
-            self.SendScintilla(SCI_ADDSELECTION, next_pos + len(sel_text), next_pos)
+        count = max(1, self.SendScintilla(SCI_GETSELECTIONS))
+        existing = set()
+        last_end = 0
+        for i in range(count):
+            a = self.SendScintilla(2579, i)  # SCI_GETSELECTIONNANCHOR
+            e = self.SendScintilla(SCI_GETSELECTIONNEND, i)
+            lo, hi = min(a, e), max(a, e)
+            existing.add((lo, hi))
+            if hi > last_end:
+                last_end = hi
+
+        pos = text_bytes.find(sel_text, last_end)
+        if pos == -1:
+            pos = text_bytes.find(sel_text, 0)
+        checked = 0
+        while pos != -1 and (pos, pos + len(sel_text)) in existing and checked < 500:
+            pos = text_bytes.find(sel_text, pos + len(sel_text))
+            if pos == -1:
+                pos = text_bytes.find(sel_text, 0)
+            checked += 1
+
+        if pos != -1 and (pos, pos + len(sel_text)) not in existing:
+            self.SendScintilla(SCI_ADDSELECTION, pos + len(sel_text), pos)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Backtab or (
@@ -883,13 +921,23 @@ class LitePadApp(QMainWindow):
         right_layout.addWidget(self.find_bar)
         right_layout.addWidget(self.v_splitter)
 
+        right_panel.setMinimumWidth(120)
         self.main_splitter.addWidget(self.sidebar)
         self.main_splitter.addWidget(right_panel)
         self.main_splitter.setCollapsible(0, True)
+        self.main_splitter.setCollapsible(1, False)
+        self.main_splitter.setStretchFactor(0, 0)
+        self.main_splitter.setStretchFactor(1, 1)
         self.main_splitter.setSizes([0, 1320])
 
         self.setCentralWidget(self.main_splitter)
         self.status = QStatusBar()
+        self.copyright_lbl = QLabel('Copyright <a href="https://smartupworld.com" style="color: #8F908A; text-decoration: none;">Smartupworld</a>')
+        self.copyright_lbl.setStyleSheet("color: #8F908A; font-size: 11px; padding: 0 6px;")
+        self.copyright_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.copyright_lbl.setOpenExternalLinks(True)
+        self.copyright_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.status.addWidget(self.copyright_lbl)
         self.cursor_label = QLabel("Ln 1, Col 1  ")
         self.fw_label = QLabel("")
         self.fw_label.setStyleSheet("color: #A6E22E; padding: 0 8px;")
@@ -1574,6 +1622,15 @@ class LitePadApp(QMainWindow):
             if 0 <= idx < self.tab_groups[0].count():
                 self.tab_groups[0].setCurrentIndex(idx)
 
+    def trigger_undo(self):
+        c = self.current_container()
+        if not c:
+            return
+        if isinstance(c, ImageEditorContainer):
+            c.undo()
+        elif hasattr(c, "editor"):
+            c.editor.undo()
+
     def trigger_redo(self):
         c = self.current_container()
         if not c:
@@ -1585,8 +1642,15 @@ class LitePadApp(QMainWindow):
 
     def keyPressEvent(self, event):
         mods = event.modifiers()
-        if (mods & Qt.KeyboardModifier.ControlModifier) and (mods & Qt.KeyboardModifier.ShiftModifier) and event.key() == Qt.Key.Key_Z:
+        has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        has_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        has_alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+        if has_ctrl and has_shift and not has_alt and event.key() == Qt.Key.Key_Z:
             self.trigger_redo()
+            event.accept()
+            return
+        if has_ctrl and has_alt and not has_shift and event.key() == Qt.Key.Key_Z:
+            self.trigger_undo()
             event.accept()
             return
         super().keyPressEvent(event)

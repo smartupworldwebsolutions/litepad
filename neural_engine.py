@@ -4,7 +4,17 @@ import os
 import re
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-BRAIN_FILE = os.path.join(BASE_DIR, "litepad_brain.json")
+LOCAL_APP_DATA = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+DATA_DIR = os.path.join(LOCAL_APP_DATA, "LitePad")
+os.makedirs(DATA_DIR, exist_ok=True)
+BRAIN_FILE = os.path.join(DATA_DIR, "litepad_brain.json")
+_LEGACY_BRAIN_FILE = os.path.join(BASE_DIR, "litepad_brain.json")
+if not os.path.exists(BRAIN_FILE) and os.path.isfile(_LEGACY_BRAIN_FILE):
+    try:
+        with open(_LEGACY_BRAIN_FILE, "r", encoding="utf-8") as _src, open(BRAIN_FILE, "w", encoding="utf-8") as _dst:
+            _dst.write(_src.read())
+    except OSError:
+        pass
 
 # Base language snippets (Shift+Tab expansion)
 SNIPPETS = {

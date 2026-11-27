@@ -27,7 +27,7 @@ class SingleStrokeKeyEdit(QKeySequenceEdit):
         super().__init__(QKeySequence(seq_str), parent)
         self.setMaximumSequenceLength(1)
         self.setClearButtonEnabled(True)
-        self.setPlaceholderText("Click & press shortcut...")
+
 
     def focusInEvent(self, event):
         self.recording_state.emit(True)

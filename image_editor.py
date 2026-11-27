@@ -1,13 +1,15 @@
 import math
 import os
 from collections import deque
-from PyQt6.QtCore import Qt, QPoint, QPointF, QRect, pyqtSignal
+from PyQt6.QtCore import Qt, QEvent, QPoint, QPointF, QRect, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QBrush,
     QColor,
     QFont,
     QImage,
+    QIcon,
     QKeySequence,
+    QPixmap,
     QPainter,
     QPen,
     QPolygonF,
@@ -18,15 +20,20 @@ from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
     QColorDialog,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QToolTip,
+    QSlider,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -47,6 +54,7 @@ class ResizeDialog(QDialog):
         self.setWindowTitle("Resize Image")
         self.ratio = width / max(1, height)
         self._updating = False
+        self._last_pct = 100
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
@@ -59,14 +67,21 @@ class ResizeDialog(QDialog):
         self.spin_h.setRange(1, 16000)
         self.spin_h.setValue(height)
 
+        self.spin_pct = QSpinBox()
+        self.spin_pct.setRange(5, 800)
+        self.spin_pct.setSuffix("%")
+        self.spin_pct.setValue(100)
+
         self.chk_lock = QCheckBox("Maintain aspect ratio")
         self.chk_lock.setChecked(True)
 
         self.spin_w.valueChanged.connect(self._on_w_changed)
         self.spin_h.valueChanged.connect(self._on_h_changed)
+        self.spin_pct.valueChanged.connect(self._on_pct_changed)
 
         form.addRow("Width (px):", self.spin_w)
         form.addRow("Height (px):", self.spin_h)
+        form.addRow("Scale (%):", self.spin_pct)
         form.addRow("", self.chk_lock)
         layout.addLayout(form)
 
@@ -89,8 +104,23 @@ class ResizeDialog(QDialog):
         self.spin_w.setValue(max(1, int(round(val * self.ratio))))
         self._updating = False
 
+    def _on_pct_changed(self, pct):
+        if self._updating:
+            return
+        self._updating = True
+        base_w = max(1, int(round(self.spin_w.value() * (pct / max(1, self._last_pct)))))
+        self.spin_w.setValue(max(1, min(16000, base_w)))
+        if self.chk_lock.isChecked():
+            self.spin_h.setValue(max(1, min(16000, int(round(self.spin_w.value() / self.ratio)))))
+        else:
+            base_h = max(1, int(round(self.spin_h.value() * (pct / max(1, self._last_pct)))))
+            self.spin_h.setValue(max(1, min(16000, base_h)))
+        self._last_pct = pct
+        self._updating = False
+
 
 class PaintCanvas(QWidget):
+    layers_changed = pyqtSignal()
     modified_changed = pyqtSignal(bool)
     status_changed = pyqtSignal(str)
     color_picked = pyqtSignal(QColor)
@@ -120,6 +150,25 @@ class PaintCanvas(QWidget):
         self._last_pt = QPoint()
         self._preview_rect = QRect()
         self._selection_rect = QRect()
+        self._crop_mode = False
+        self._crop_rect = QRect()
+        self._crop_drag_mode = None
+        self._crop_drag_origin = QPoint()
+        self._crop_orig_rect = QRect()
+        self._init_transform_state()
+        self._move_drag = False
+        self._move_origin = QPoint()
+        self._move_orig_img = QImage()
+        self.layers = [
+            {
+                "name": "Background",
+                "image": self.image.copy(),
+                "visible": True,
+                "opacity": 100,
+                "blend": "Normal",
+            }
+        ]
+        self.active_layer_idx = 0
         self._undo_stack = []
         self._redo_stack = []
 
@@ -141,8 +190,41 @@ class PaintCanvas(QWidget):
             parts.append(f"Sel {r.width()}x{r.height()}")
         self.status_changed.emit("  |  ".join(parts))
 
+    def _snapshot_layers(self):
+        return [
+            {
+                "name": lyr["name"],
+                "image": lyr["image"].copy(),
+                "visible": lyr.get("visible", True),
+                "opacity": lyr.get("opacity", 100),
+                "blend": lyr.get("blend", "Normal"),
+            }
+            for lyr in self.layers
+        ]
+
+    def _restore_snapshot(self, snap):
+        self.layers = [
+            {
+                "name": lyr["name"],
+                "image": lyr["image"].copy(),
+                "visible": lyr.get("visible", True),
+                "opacity": lyr.get("opacity", 100),
+                "blend": lyr.get("blend", "Normal"),
+            }
+            for lyr in snap["layers"]
+        ]
+        self.active_layer_idx = max(0, min(snap["active_layer_idx"], len(self.layers) - 1))
+        self.composite_layers()
+        self.layers_changed.emit()
+        self._emit_status()
+
     def _push_undo(self):
-        self._undo_stack.append(self.image.copy())
+        self._sync_active_layer_from_image()
+        self._undo_stack.append({
+            "image": self.image.copy(),
+            "layers": self._snapshot_layers(),
+            "active_layer_idx": self.active_layer_idx,
+        })
         if len(self._undo_stack) > 40:
             self._undo_stack.pop(0)
         self._redo_stack.clear()
@@ -161,19 +243,42 @@ class PaintCanvas(QWidget):
         )
 
     def undo(self):
+        if self._xform_active:
+            self.cancel_transform()
+            return
         if not self._undo_stack:
             return
-        self._redo_stack.append(self.image.copy())
-        self.image = self._undo_stack.pop()
-        self._sync_size()
+        self._redo_stack.append({
+            "image": self.image.copy(),
+            "layers": self._snapshot_layers(),
+            "active_layer_idx": self.active_layer_idx,
+        })
+        snap = self._undo_stack.pop()
+        if isinstance(snap, dict):
+            self._restore_snapshot(snap)
+        else:
+            self.image = snap.copy()
+            self._sync_size()
+            self._emit_status()
         self._mark_modified(True)
 
     def redo(self):
+        if self._xform_active:
+            self.apply_transform()
         if not self._redo_stack:
             return
-        self._undo_stack.append(self.image.copy())
-        self.image = self._redo_stack.pop()
-        self._sync_size()
+        self._undo_stack.append({
+            "image": self.image.copy(),
+            "layers": self._snapshot_layers(),
+            "active_layer_idx": self.active_layer_idx,
+        })
+        snap = self._redo_stack.pop()
+        if isinstance(snap, dict):
+            self._restore_snapshot(snap)
+        else:
+            self.image = snap.copy()
+            self._sync_size()
+            self._emit_status()
         self._mark_modified(True)
 
     def set_zoom(self, factor):
@@ -189,58 +294,496 @@ class PaintCanvas(QWidget):
             return
         super().wheelEvent(event)
 
+    def _active_target_image(self):
+        if 0 <= self.active_layer_idx < len(self.layers):
+            return self.layers[self.active_layer_idx]["image"]
+        return self.image
+
+    def _finish_layer_edit(self):
+        self.composite_layers()
+        self._mark_modified(True)
+
     def rotate(self, degrees):
+        self.cancel_transform()
         self._push_undo()
-        self.image = self.image.transformed(QTransform().rotate(degrees))
+        tr = QTransform().rotate(degrees)
+        for lyr in self.layers:
+            lyr["image"] = lyr["image"].transformed(tr)
         self._selection_rect = QRect()
-        self._sync_size()
+        self.composite_layers()
         self._mark_modified(True)
 
     def flip(self, horizontal=True):
+        self.cancel_transform()
         self._push_undo()
-        self.image = self.image.mirrored(horizontal, not horizontal)
+        for lyr in self.layers:
+            lyr["image"] = lyr["image"].mirrored(horizontal, not horizontal)
         self._selection_rect = QRect()
-        self._sync_size()
+        self.composite_layers()
         self._mark_modified(True)
 
     def resize_image(self):
+        self.cancel_transform()
         dlg = ResizeDialog(self.image.width(), self.image.height(), self)
         if dlg.exec():
             nw, nh = dlg.spin_w.value(), dlg.spin_h.value()
             if nw != self.image.width() or nh != self.image.height():
                 self._push_undo()
-                self.image = self.image.scaled(
-                    nw,
-                    nh,
-                    Qt.AspectRatioMode.IgnoreAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
+                for lyr in self.layers:
+                    lyr["image"] = lyr["image"].scaled(
+                        nw,
+                        nh,
+                        Qt.AspectRatioMode.IgnoreAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
                 self._selection_rect = QRect()
-                self._sync_size()
+                self.composite_layers()
                 self._mark_modified(True)
 
     def apply_grayscale(self):
+        self.cancel_transform()
         self._push_undo()
-        self.image = self.image.convertToFormat(QImage.Format.Format_Grayscale8).convertToFormat(QImage.Format.Format_ARGB32)
-        self.update()
+        tgt = self._active_target_image()
+        gray = tgt.convertToFormat(QImage.Format.Format_Grayscale8).convertToFormat(QImage.Format.Format_ARGB32)
+        self.layers[self.active_layer_idx]["image"] = gray
+        self.composite_layers()
         self._mark_modified(True)
 
     def apply_invert(self):
+        self.cancel_transform()
         self._push_undo()
-        self.image.invertPixels(QImage.InvertMode.InvertRgb)
-        self.update()
+        tgt = self._active_target_image()
+        inv = tgt.copy()
+        inv.invertPixels(QImage.InvertMode.InvertRgb)
+        self.layers[self.active_layer_idx]["image"] = inv
+        self.composite_layers()
         self._mark_modified(True)
 
-    def crop_to_selection(self):
-        r = self._selection_rect.normalized().intersected(self.image.rect())
+    BLEND_MODES = {
+        "Normal": QPainter.CompositionMode.CompositionMode_SourceOver,
+        "Multiply": QPainter.CompositionMode.CompositionMode_Multiply,
+        "Screen": QPainter.CompositionMode.CompositionMode_Screen,
+        "Overlay": QPainter.CompositionMode.CompositionMode_Overlay,
+        "Darken": QPainter.CompositionMode.CompositionMode_Darken,
+        "Lighten": QPainter.CompositionMode.CompositionMode_Lighten,
+    }
+
+    def _sync_active_layer_from_image(self):
+        pass
+
+    def composite_layers(self):
+        if not self.layers:
+            return
+        w = max(1, max(lyr["image"].width() for lyr in self.layers))
+        h = max(1, max(lyr["image"].height() for lyr in self.layers))
+        out = QImage(w, h, QImage.Format.Format_ARGB32)
+        out.fill(Qt.GlobalColor.transparent)
+        p = QPainter(out)
+        for lyr in self.layers:
+            if not lyr.get("visible", True):
+                continue
+            p.setOpacity(max(0.0, min(1.0, lyr.get("opacity", 100) / 100.0)))
+            p.setCompositionMode(self.BLEND_MODES.get(lyr.get("blend", "Normal"), QPainter.CompositionMode.CompositionMode_SourceOver))
+            p.drawImage(0, 0, lyr["image"])
+        p.end()
+        self.image = out
+        self._sync_size()
+
+    def add_layer(self, name=None):
+        self.apply_transform()
+        self._push_undo()
+        idx = len(self.layers) + 1
+        lyr_img = QImage(self.image.width(), self.image.height(), QImage.Format.Format_ARGB32)
+        lyr_img.fill(Qt.GlobalColor.transparent)
+        self.layers.insert(self.active_layer_idx + 1, {
+            "name": name or f"Layer {idx}",
+            "image": lyr_img,
+            "visible": True,
+            "opacity": 100,
+            "blend": "Normal",
+        })
+        self.active_layer_idx += 1
+        self.composite_layers()
+        self.layers_changed.emit()
+        self._mark_modified(True)
+
+    def duplicate_layer(self):
+        if not self.layers:
+            return
+        self.apply_transform()
+        self._push_undo()
+        cur = self.layers[self.active_layer_idx]
+        copy_lyr = {
+            "name": f"{cur['name']} Copy",
+            "image": cur["image"].copy(),
+            "visible": cur["visible"],
+            "opacity": cur["opacity"],
+            "blend": cur["blend"],
+        }
+        self.layers.insert(self.active_layer_idx + 1, copy_lyr)
+        self.active_layer_idx += 1
+        self.composite_layers()
+        self.layers_changed.emit()
+        self._mark_modified(True)
+
+    def delete_layer(self):
+        if len(self.layers) <= 1:
+            return
+        self.cancel_transform()
+        self._push_undo()
+        self.layers.pop(self.active_layer_idx)
+        self.active_layer_idx = max(0, min(self.active_layer_idx, len(self.layers) - 1))
+        self.composite_layers()
+        self.layers_changed.emit()
+        self._mark_modified(True)
+
+    def move_layer(self, delta):
+        new_idx = self.active_layer_idx + delta
+        if not (0 <= new_idx < len(self.layers)):
+            return
+        self.apply_transform()
+        self._push_undo()
+        self.layers[self.active_layer_idx], self.layers[new_idx] = self.layers[new_idx], self.layers[self.active_layer_idx]
+        self.active_layer_idx = new_idx
+        self.composite_layers()
+        self.layers_changed.emit()
+        self._mark_modified(True)
+
+    def rename_layer(self, idx, new_name):
+        if 0 <= idx < len(self.layers) and new_name.strip():
+            self._push_undo()
+            self.layers[idx]["name"] = new_name.strip()
+            self.layers_changed.emit()
+            self._mark_modified(True)
+
+    def merge_down_layer(self):
+        if self.active_layer_idx <= 0 or self.active_layer_idx >= len(self.layers):
+            return
+        self.apply_transform()
+        self._push_undo()
+        top = self.layers[self.active_layer_idx]
+        bot = self.layers[self.active_layer_idx - 1]
+        out = bot["image"].convertToFormat(QImage.Format.Format_ARGB32)
+        p = QPainter(out)
+        if top.get("visible", True):
+            p.setOpacity(max(0.0, min(1.0, top.get("opacity", 100) / 100.0)))
+            p.setCompositionMode(self.BLEND_MODES.get(top.get("blend", "Normal"), QPainter.CompositionMode.CompositionMode_SourceOver))
+            p.drawImage(0, 0, top["image"])
+        p.end()
+        bot["image"] = out
+        self.layers.pop(self.active_layer_idx)
+        self.active_layer_idx -= 1
+        self.composite_layers()
+        self.layers_changed.emit()
+        self._mark_modified(True)
+
+    def flatten_layers(self):
+        if len(self.layers) <= 1:
+            return
+        self.apply_transform()
+        self._push_undo()
+        self.composite_layers()
+        self.layers = [{
+            "name": "Background",
+            "image": self.image.copy(),
+            "visible": True,
+            "opacity": 100,
+            "blend": "Normal",
+        }]
+        self.active_layer_idx = 0
+        self.layers_changed.emit()
+        self._mark_modified(True)
+
+    def select_all(self):
+        if self._crop_mode or self._xform_active:
+            return
+        self._selection_rect = self.image.rect()
+        self.status_changed.emit(f"Selected all: {self.image.width()}x{self.image.height()}px (Press Ctrl+T to transform)")
+        self.update()
+
+    def deselect(self):
+        if not self._selection_rect.isNull():
+            self._selection_rect = QRect()
+            self._emit_status()
+            self.update()
+
+    def _init_transform_state(self):
+        self._xform_active = False
+        self._xform_source = QImage()
+        self._xform_rect = QRect()
+        self._xform_initial_rect = QRect()
+        self._xform_angle = 0.0
+        self._xform_flip_h = False
+        self._xform_flip_v = False
+        self._xform_drag = None
+        self._xform_origin = QPointF()
+        self._xform_orig_rect = QRect()
+        self._xform_orig_angle = 0.0
+
+    def _emit_xform_status(self):
+        r = self._xform_rect.normalized()
+        self.status_changed.emit(
+            f"Transform | X:{r.x()} Y:{r.y()} W:{r.width()} H:{r.height()} Angle:{self._xform_angle:.1f}° | Enter: Apply, Esc: Cancel, Right-click: Options"
+        )
+
+    def _non_transparent_rect(self, img):
+        img = img.convertToFormat(QImage.Format.Format_ARGB32)
+        w, h = img.width(), img.height()
+        if w <= 0 or h <= 0:
+            return QRect()
+        bpl = img.bytesPerLine()
+        ptr = img.constBits()
+        ptr.setsize(h * bpl)
+        buf = bytes(ptr)
+        min_x, min_y, max_x, max_y = w, h, -1, -1
+        for y in range(h):
+            row_alpha = buf[y * bpl + 3 : y * bpl + w * 4 : 4]
+            if any(row_alpha):
+                if min_y == h:
+                    min_y = y
+                max_y = y
+                for x, a in enumerate(row_alpha):
+                    if a:
+                        if x < min_x:
+                            min_x = x
+                        break
+                for x in range(w - 1, -1, -1):
+                    if row_alpha[x]:
+                        if x > max_x:
+                            max_x = x
+                        break
+        if max_x < min_x or max_y < min_y:
+            return QRect()
+        return QRect(min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
+
+    def start_transform(self):
+        if self._xform_active:
+            return
+        if self._crop_mode:
+            self.cancel_crop()
+        layer_img = self._active_target_image().convertToFormat(QImage.Format.Format_ARGB32)
+        has_sel = not self._selection_rect.isNull()
+        if has_sel:
+            sel = self._selection_rect.normalized().intersected(layer_img.rect())
+            if sel.width() >= 2 and sel.height() >= 2:
+                self._push_undo()
+                raw = layer_img.copy(sel)
+                bounds = self._non_transparent_rect(raw)
+                if not bounds.isNull():
+                    self._xform_source = raw.copy(bounds)
+                    self._xform_rect = QRect(sel.x() + bounds.x(), sel.y() + bounds.y(), bounds.width(), bounds.height())
+                else:
+                    self._xform_source = raw
+                    self._xform_rect = QRect(sel)
+                cleared = layer_img.copy()
+                cp = QPainter(cleared)
+                cp.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+                cp.fillRect(sel, Qt.GlobalColor.transparent)
+                cp.end()
+                self.layers[self.active_layer_idx]["image"] = cleared
+            else:
+                has_sel = False
+        if not has_sel:
+            self._push_undo()
+            bounds = self._non_transparent_rect(layer_img)
+            if not bounds.isNull():
+                self._xform_source = layer_img.copy(bounds)
+                self._xform_rect = QRect(bounds)
+            else:
+                self._xform_source = layer_img.copy()
+                self._xform_rect = QRect(0, 0, layer_img.width(), layer_img.height())
+            empty = QImage(layer_img.width(), layer_img.height(), QImage.Format.Format_ARGB32)
+            empty.fill(Qt.GlobalColor.transparent)
+            self.layers[self.active_layer_idx]["image"] = empty
+
+        self.composite_layers()
+        self._xform_initial_rect = QRect(self._xform_rect)
+        self._xform_active = True
+        self._xform_angle = 0.0
+        self._xform_flip_h = False
+        self._xform_flip_v = False
+        self._xform_drag = None
+        self.setFocus()
+        self.update()
+        self._emit_xform_status()
+
+    def _build_xform_matrix(self):
+        r = self._xform_rect.normalized()
+        cx, cy = r.center().x(), r.center().y()
+        sx = max(0.05, r.width() / max(1, self._xform_source.width()))
+        sy = max(0.05, r.height() / max(1, self._xform_source.height()))
+        if self._xform_flip_h:
+            sx = -sx
+        if self._xform_flip_v:
+            sy = -sy
+        tr = QTransform()
+        tr.translate(cx, cy)
+        if abs(self._xform_angle) > 0.01:
+            tr.rotate(self._xform_angle)
+        tr.scale(sx, sy)
+        tr.translate(-self._xform_source.width() / 2.0, -self._xform_source.height() / 2.0)
+        return tr
+
+    def apply_transform(self):
+        if not self._xform_active:
+            return
+        tr = self._build_xform_matrix()
+        target = self._active_target_image().convertToFormat(QImage.Format.Format_ARGB32)
+        p = QPainter(target)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        p.setTransform(tr)
+        p.drawImage(0, 0, self._xform_source)
+        p.end()
+
+        self.layers[self.active_layer_idx]["image"] = target
+        self._xform_active = False
+        self._xform_source = QImage()
+        self._xform_rect = QRect()
+        self._xform_angle = 0.0
+        self._xform_flip_h = False
+        self._xform_flip_v = False
+        self._xform_drag = None
+        self._selection_rect = QRect()
+        self.composite_layers()
+        self._mark_modified(True)
+        self._emit_status()
+
+    def cancel_transform(self):
+        if not self._xform_active:
+            return
+        self._xform_active = False
+        self._xform_source = QImage()
+        self._xform_rect = QRect()
+        self._xform_angle = 0.0
+        self._xform_flip_h = False
+        self._xform_flip_v = False
+        self._xform_drag = None
+        if self._undo_stack:
+            snap = self._undo_stack.pop()
+            if isinstance(snap, dict):
+                self._restore_snapshot(snap)
+            else:
+                self.image = snap
+                self._sync_size()
+        self.update()
+        self._emit_status()
+
+    def _xform_handles(self, r):
+        cx, cy = r.center().x(), r.center().y()
+        rot_y = r.top() - max(14, int(18 / max(0.2, self.zoom)))
+        return {
+            "tl": QPoint(r.left(), r.top()),
+            "tm": QPoint(cx, r.top()),
+            "tr": QPoint(r.right(), r.top()),
+            "ml": QPoint(r.left(), cy),
+            "mr": QPoint(r.right(), cy),
+            "bl": QPoint(r.left(), r.bottom()),
+            "bm": QPoint(cx, r.bottom()),
+            "br": QPoint(r.right(), r.bottom()),
+            "rot": QPoint(cx, rot_y),
+        }
+
+    def _show_xform_menu(self, global_pos):
+        from PyQt6.QtWidgets import QMenu
+        menu = QMenu(self)
+        act_fh = menu.addAction("Flip Horizontal")
+        act_fv = menu.addAction("Flip Vertical")
+        menu.addSeparator()
+        act_cw = menu.addAction("Rotate 90° CW")
+        act_ccw = menu.addAction("Rotate 90° CCW")
+        act_180 = menu.addAction("Rotate 180°")
+        menu.addSeparator()
+        act_reset = menu.addAction("Reset Transform")
+        act_apply = menu.addAction("Apply (Enter)")
+        act_cancel = menu.addAction("Cancel (Esc)")
+        chosen = menu.exec(global_pos)
+        if chosen == act_fh:
+            self._xform_flip_h = not self._xform_flip_h
+        elif chosen == act_fv:
+            self._xform_flip_v = not self._xform_flip_v
+        elif chosen == act_cw:
+            self._xform_angle = (self._xform_angle + 90.0) % 360.0
+        elif chosen == act_ccw:
+            self._xform_angle = (self._xform_angle - 90.0) % 360.0
+        elif chosen == act_180:
+            self._xform_angle = (self._xform_angle + 180.0) % 360.0
+        elif chosen == act_reset:
+            self._xform_rect = QRect(self._xform_initial_rect)
+            self._xform_angle = 0.0
+            self._xform_flip_h = False
+            self._xform_flip_v = False
+        elif chosen == act_apply:
+            self.apply_transform()
+            return
+        elif chosen == act_cancel:
+            self.cancel_transform()
+            return
+        self.update()
+        self._emit_xform_status()
+    def start_crop_mode(self):
+        if not self._selection_rect.isNull():
+            r = self._selection_rect.normalized().intersected(self.image.rect())
+            if r.width() >= 4 and r.height() >= 4:
+                self._crop_rect = r
+        if self._crop_rect.isNull() or self._crop_rect.width() < 4 or self._crop_rect.height() < 4:
+            cw = max(16, int(self.image.width() * 0.7))
+            ch = max(16, int(self.image.height() * 0.7))
+            cx = (self.image.width() - cw) // 2
+            cy = (self.image.height() - ch) // 2
+            self._crop_rect = QRect(cx, cy, cw, ch)
+        self._crop_mode = True
+        self._crop_drag_mode = None
+        self.update()
+        self._emit_status()
+
+    def apply_crop(self):
+        if not self._crop_mode:
+            self.start_crop_mode()
+            return
+        r = self._crop_rect.normalized().intersected(self.image.rect())
+        self._crop_mode = False
+        self._crop_drag_mode = None
         if r.width() < 2 or r.height() < 2:
-            QMessageBox.information(self, "Crop", "Drag a rectangle with the Select tool first.")
+            self._crop_rect = QRect()
+            self.update()
             return
         self._push_undo()
         self.image = self.image.copy(r)
+        for lyr in self.layers:
+            lyr["image"] = lyr["image"].copy(r)
         self._selection_rect = QRect()
+        self._crop_rect = QRect()
         self._sync_size()
         self._mark_modified(True)
+
+    def cancel_crop(self):
+        self._crop_mode = False
+        self._crop_drag_mode = None
+        self._crop_rect = QRect()
+        self.update()
+        self._emit_status()
+
+    def _hit_crop_handle(self, pt):
+        r = self._crop_rect.normalized()
+        pad = max(6, int(8 / max(0.2, self.zoom)))
+        if abs(pt.x() - r.left()) <= pad and abs(pt.y() - r.top()) <= pad:
+            return "tl"
+        if abs(pt.x() - r.right()) <= pad and abs(pt.y() - r.top()) <= pad:
+            return "tr"
+        if abs(pt.x() - r.left()) <= pad and abs(pt.y() - r.bottom()) <= pad:
+            return "bl"
+        if abs(pt.x() - r.right()) <= pad and abs(pt.y() - r.bottom()) <= pad:
+            return "br"
+        if r.contains(pt):
+            return "move"
+        return "new"
+
+    def crop_to_selection(self):
+        if self._crop_mode:
+            self.apply_crop()
+        else:
+            self.start_crop_mode()
 
     def clear_selection(self):
         if self._selection_rect.isNull():
@@ -249,46 +792,96 @@ class PaintCanvas(QWidget):
         if r.width() < 1 or r.height() < 1:
             return
         self._push_undo()
-        p = QPainter(self.image)
+        tgt = self._active_target_image()
+        p = QPainter(tgt)
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
         p.fillRect(r, Qt.GlobalColor.transparent)
         p.end()
-        self.update()
-        self._mark_modified(True)
+        self._finish_layer_edit()
 
     def copy_to_clipboard(self):
         cb = QApplication.clipboard()
+        if self._xform_active and not self._xform_source.isNull():
+            cb.setImage(self._xform_source)
+            self.status_changed.emit("Copied active element to clipboard")
+            return
+        tgt = self._active_target_image()
         if not self._selection_rect.isNull():
-            r = self._selection_rect.normalized().intersected(self.image.rect())
+            r = self._selection_rect.normalized().intersected(tgt.rect())
             if r.width() > 0 and r.height() > 0:
-                cb.setImage(self.image.copy(r))
+                cb.setImage(tgt.copy(r))
+                self.status_changed.emit(f"Copied selection ({r.width()}x{r.height()}px)")
                 return
-        cb.setImage(self.image)
+        cb.setImage(tgt)
+        self.status_changed.emit(f"Copied layer ({tgt.width()}x{tgt.height()}px)")
+
+    def cut_to_clipboard(self):
+        if self._xform_active and not self._xform_source.isNull():
+            QApplication.clipboard().setImage(self._xform_source)
+            self._xform_active = False
+            self._xform_source = QImage()
+            self._xform_rect = QRect()
+            self._xform_angle = 0.0
+            self._xform_flip_h = False
+            self._xform_flip_v = False
+            self._xform_drag = None
+            self.composite_layers()
+            self._mark_modified(True)
+            self.status_changed.emit("Cut active element to clipboard")
+            return
+        self.copy_to_clipboard()
+        if not self._selection_rect.isNull():
+            self.clear_selection()
+            self._selection_rect = QRect()
+        else:
+            self._push_undo()
+            self._active_target_image().fill(Qt.GlobalColor.transparent)
+            self.composite_layers()
+            self._mark_modified(True)
+        self.status_changed.emit("Cut to clipboard")
 
     def paste_from_clipboard(self):
+        if self._xform_active:
+            self.apply_transform()
+        if self._crop_mode:
+            self.cancel_crop()
         cb = QApplication.clipboard()
         clip_img = cb.image()
         if clip_img.isNull():
             return
         self._push_undo()
         clip_img = clip_img.convertToFormat(QImage.Format.Format_ARGB32)
-        if clip_img.width() > self.image.width() or clip_img.height() > self.image.height():
-            new_w = max(self.image.width(), clip_img.width())
-            new_h = max(self.image.height(), clip_img.height())
-            canvas_img = QImage(new_w, new_h, QImage.Format.Format_ARGB32)
-            canvas_img.fill(Qt.GlobalColor.transparent)
-            p = QPainter(canvas_img)
-            p.drawImage(0, 0, self.image)
-            p.drawImage(0, 0, clip_img)
-            p.end()
-            self.image = canvas_img
-        else:
-            p = QPainter(self.image)
-            p.drawImage(0, 0, clip_img)
-            p.end()
-        self._selection_rect = QRect(0, 0, clip_img.width(), clip_img.height())
-        self._sync_size()
-        self._mark_modified(True)
+        bounds = self._non_transparent_rect(clip_img)
+        if not bounds.isNull():
+            clip_img = clip_img.copy(bounds)
+        lyr_img = QImage(self.image.width(), self.image.height(), QImage.Format.Format_ARGB32)
+        lyr_img.fill(Qt.GlobalColor.transparent)
+        idx = len(self.layers) + 1
+        self.layers.insert(self.active_layer_idx + 1, {
+            "name": f"Pasted {idx}",
+            "image": lyr_img,
+            "visible": True,
+            "opacity": 100,
+            "blend": "Normal",
+        })
+        self.active_layer_idx += 1
+        self.composite_layers()
+        self.layers_changed.emit()
+
+        cx = (self.image.width() - clip_img.width()) // 2
+        cy = (self.image.height() - clip_img.height()) // 2
+        self._xform_source = clip_img
+        self._xform_rect = QRect(cx, cy, clip_img.width(), clip_img.height())
+        self._xform_initial_rect = QRect(self._xform_rect)
+        self._xform_active = True
+        self._xform_angle = 0.0
+        self._xform_flip_h = False
+        self._xform_flip_v = False
+        self._xform_drag = None
+        self._selection_rect = QRect()
+        self.setFocus()
+        self.update()
+        self._emit_xform_status()
 
     def _draw_arrow(self, painter, p1, p2, width):
         painter.drawLine(p1, p2)
@@ -312,24 +905,59 @@ class PaintCanvas(QWidget):
         painter.drawPolygon(QPolygonF([QPointF(p2), pt_a, pt_b]))
 
     def _flood_fill(self, start_pt, fill_color):
-        target_rgba = self.image.pixel(start_pt)
+        tgt = self._active_target_image()
+        target_rgba = tgt.pixel(start_pt)
         replacement_rgba = fill_color.rgba()
         if target_rgba == replacement_rgba:
             return
-        w, h = self.image.width(), self.image.height()
+        w, h = tgt.width(), tgt.height()
         q = deque([(start_pt.x(), start_pt.y())])
         visited = set()
         while q:
             x, y = q.popleft()
             if (x, y) in visited or x < 0 or y < 0 or x >= w or y >= h:
                 continue
-            if self.image.pixel(x, y) != target_rgba:
+            if tgt.pixel(x, y) != target_rgba:
                 continue
             visited.add((x, y))
-            self.image.setPixel(x, y, replacement_rgba)
+            tgt.setPixel(x, y, replacement_rgba)
             q.extend([(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)])
 
     def keyPressEvent(self, event):
+        if self._crop_mode:
+            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self.apply_crop()
+                event.accept()
+                return
+            if event.key() == Qt.Key.Key_Escape:
+                self.cancel_crop()
+                event.accept()
+                return
+        if self._xform_active:
+            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self.apply_transform()
+                event.accept()
+                return
+            if event.key() == Qt.Key.Key_Escape:
+                self.cancel_transform()
+                event.accept()
+                return
+            step = 10 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 1
+            if event.key() == Qt.Key.Key_Left:
+                self._xform_rect.translate(-step, 0)
+            elif event.key() == Qt.Key.Key_Right:
+                self._xform_rect.translate(step, 0)
+            elif event.key() == Qt.Key.Key_Up:
+                self._xform_rect.translate(0, -step)
+            elif event.key() == Qt.Key.Key_Down:
+                self._xform_rect.translate(0, step)
+            else:
+                step = 0
+            if step:
+                self.update()
+                self._emit_xform_status()
+                event.accept()
+                return
         mods = event.modifiers()
         if (mods & Qt.KeyboardModifier.ControlModifier) and event.key() == Qt.Key.Key_Z:
             if mods & Qt.KeyboardModifier.ShiftModifier:
@@ -342,9 +970,38 @@ class PaintCanvas(QWidget):
 
     def mousePressEvent(self, event):
         self.setFocus()
+        if event.button() == Qt.MouseButton.RightButton and self._xform_active:
+            self._show_xform_menu(event.globalPosition().toPoint())
+            return
         if event.button() != Qt.MouseButton.LeftButton:
             return
         pt = self._to_img_pt(event.position())
+
+        if self._crop_mode:
+            self._crop_drag_mode = self._hit_crop_handle(pt)
+            self._crop_drag_origin = pt
+            self._crop_orig_rect = QRect(self._crop_rect)
+            return
+
+        if self._xform_active:
+            r = self._xform_rect.normalized()
+            pad = max(7, int(9 / max(0.2, self.zoom)))
+            handles = self._xform_handles(r)
+            hit = None
+            for name, hpt in handles.items():
+                if abs(pt.x() - hpt.x()) <= pad and abs(pt.y() - hpt.y()) <= pad:
+                    hit = name
+                    break
+            if hit:
+                self._xform_drag = hit
+            elif r.contains(pt):
+                self._xform_drag = "move"
+            else:
+                self._xform_drag = "rot"
+            self._xform_origin = QPointF(pt)
+            self._xform_orig_rect = QRect(self._xform_rect)
+            self._xform_orig_angle = self._xform_angle
+            return
 
         if self.tool == "picker":
             self.pen_color = QColor(self.image.pixel(pt))
@@ -355,22 +1012,28 @@ class PaintCanvas(QWidget):
         if self.tool == "fill":
             self._push_undo()
             self._flood_fill(pt, self.pen_color)
-            self.update()
-            self._mark_modified(True)
+            self._finish_layer_edit()
+            return
+
+        if self.tool == "move":
+            self._push_undo()
+            self._move_drag = True
+            self._move_origin = pt
+            self._move_orig_img = self._active_target_image().copy()
             return
 
         if self.tool == "text":
             txt, ok = QInputDialog.getText(self, "Add Text", "Text to draw:")
             if ok and txt:
                 self._push_undo()
-                p = QPainter(self.image)
+                tgt = self._active_target_image()
+                p = QPainter(tgt)
                 p.setRenderHint(QPainter.RenderHint.Antialiasing)
                 p.setPen(self.pen_color)
                 p.setFont(QFont("Segoe UI", max(11, self.pen_size * 4), QFont.Weight.Bold))
                 p.drawText(pt, txt)
                 p.end()
-                self.update()
-                self._mark_modified(True)
+                self._finish_layer_edit()
             return
 
         self._drawing = True
@@ -378,9 +1041,23 @@ class PaintCanvas(QWidget):
         self._last_pt = pt
         self._preview_rect = QRect(pt, pt)
 
+        if self.tool == "move" and self._move_drag:
+            dx = pt.x() - self._move_origin.x()
+            dy = pt.y() - self._move_origin.y()
+            moved = QImage(self._move_orig_img.width(), self._move_orig_img.height(), QImage.Format.Format_ARGB32)
+            moved.fill(Qt.GlobalColor.transparent)
+            p = QPainter(moved)
+            p.drawImage(dx, dy, self._move_orig_img)
+            p.end()
+            self.layers[self.active_layer_idx]["image"] = moved
+            self.composite_layers()
+            self.status_changed.emit(f"Moving '{self.layers[self.active_layer_idx]['name']}' ({dx:+d}, {dy:+d}px)")
+            return
+
         if self.tool in ("brush", "pencil", "eraser"):
             self._push_undo()
-            p = QPainter(self.image)
+            tgt = self._active_target_image()
+            p = QPainter(tgt)
             if self.tool != "pencil":
                 p.setRenderHint(QPainter.RenderHint.Antialiasing)
             if self.tool == "eraser":
@@ -392,16 +1069,104 @@ class PaintCanvas(QWidget):
             p.setPen(QPen(col, sz, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             p.drawPoint(pt)
             p.end()
-            self.update()
-            self._mark_modified(True)
+            self._finish_layer_edit()
 
     def mouseMoveEvent(self, event):
         pt = self._to_img_pt(event.position())
         self._emit_status(pt)
+        if self._xform_active and self._xform_drag:
+            mods = event.modifiers()
+            keep_ratio = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+            from_center = bool(mods & Qt.KeyboardModifier.AltModifier)
+            dx = int(round(pt.x() - self._xform_origin.x()))
+            dy = int(round(pt.y() - self._xform_origin.y()))
+            r = QRect(self._xform_orig_rect)
+            ow, oh = max(1, r.width()), max(1, r.height())
+            aspect = ow / oh
+
+            if self._xform_drag == "move":
+                r.translate(dx, dy)
+                self._xform_rect = r
+            elif self._xform_drag == "rot":
+                c = QPointF(r.center())
+                a1 = math.degrees(math.atan2(self._xform_origin.y() - c.y(), self._xform_origin.x() - c.x()))
+                a2 = math.degrees(math.atan2(pt.y() - c.y(), pt.x() - c.x()))
+                ang = self._xform_orig_angle + (a2 - a1)
+                if keep_ratio:
+                    ang = round(ang / 15.0) * 15.0
+                self._xform_angle = ang
+            else:
+                l, t, ri, b = r.left(), r.top(), r.right(), r.bottom()
+                if "l" in self._xform_drag:
+                    l = min(pt.x(), ri - 8)
+                if "r" in self._xform_drag:
+                    ri = max(pt.x(), l + 8)
+                if "t" in self._xform_drag:
+                    t = min(pt.y(), b - 8)
+                if "b" in self._xform_drag:
+                    b = max(pt.y(), t + 8)
+
+                if keep_ratio and self._xform_drag in ("tl", "tr", "bl", "br"):
+                    nw = max(8, ri - l)
+                    nh = max(8, b - t)
+                    if nw / aspect >= nh:
+                        nh = max(8, int(round(nw / aspect)))
+                    else:
+                        nw = max(8, int(round(nh * aspect)))
+                    if "l" in self._xform_drag:
+                        l = ri - nw
+                    else:
+                        ri = l + nw
+                    if "t" in self._xform_drag:
+                        t = b - nh
+                    else:
+                        b = t + nh
+
+                if from_center:
+                    cx, cy = r.center().x(), r.center().y()
+                    hw = max(4, max(abs(cx - l), abs(ri - cx)))
+                    hh = max(4, max(abs(cy - t), abs(b - cy)))
+                    if keep_ratio and self._xform_drag in ("tl", "tr", "bl", "br"):
+                        hh = max(4, int(round(hw / aspect)))
+                    l, ri, t, b = cx - hw, cx + hw, cy - hh, cy + hh
+
+                self._xform_rect = QRect(QPoint(int(l), int(t)), QPoint(int(ri), int(b)))
+            self.update()
+            self._emit_xform_status()
+            return
+        if self._crop_mode and self._crop_drag_mode:
+            dx = pt.x() - self._crop_drag_origin.x()
+            dy = pt.y() - self._crop_drag_origin.y()
+            r = QRect(self._crop_orig_rect)
+            img_r = self.image.rect()
+            if self._crop_drag_mode == "move":
+                r.translate(dx, dy)
+                if r.left() < 0:
+                    r.moveLeft(0)
+                if r.top() < 0:
+                    r.moveTop(0)
+                if r.right() > img_r.right():
+                    r.moveRight(img_r.right())
+                if r.bottom() > img_r.bottom():
+                    r.moveBottom(img_r.bottom())
+                self._crop_rect = r
+            elif self._crop_drag_mode == "tl":
+                self._crop_rect = QRect(QPoint(min(pt.x(), r.right() - 4), min(pt.y(), r.bottom() - 4)), r.bottomRight()).intersected(img_r)
+            elif self._crop_drag_mode == "tr":
+                self._crop_rect = QRect(QPoint(r.left(), min(pt.y(), r.bottom() - 4)), QPoint(max(pt.x(), r.left() + 4), r.bottom())).intersected(img_r)
+            elif self._crop_drag_mode == "bl":
+                self._crop_rect = QRect(QPoint(min(pt.x(), r.right() - 4), r.top()), QPoint(r.right(), max(pt.y(), r.top() + 4))).intersected(img_r)
+            elif self._crop_drag_mode == "br":
+                self._crop_rect = QRect(r.topLeft(), QPoint(max(pt.x(), r.left() + 4), max(pt.y(), r.top() + 4))).intersected(img_r)
+            else:
+                self._crop_rect = QRect(self._crop_drag_origin, pt).normalized().intersected(img_r)
+            self.update()
+            return
         if not self._drawing:
             return
         if self.tool in ("brush", "pencil", "eraser"):
-            p = QPainter(self.image)
+            tgt = self._active_target_image()
+            p = QPainter(tgt)
             if self.tool != "pencil":
                 p.setRenderHint(QPainter.RenderHint.Antialiasing)
             if self.tool == "eraser":
@@ -414,13 +1179,22 @@ class PaintCanvas(QWidget):
             p.drawLine(self._last_pt, pt)
             p.end()
             self._last_pt = pt
-            self.update()
+            self._finish_layer_edit()
         else:
             self._last_pt = pt
             self._preview_rect = QRect(self._start_pt, pt)
             self.update()
 
     def mouseReleaseEvent(self, event):
+        if self._xform_active and self._xform_drag and event.button() == Qt.MouseButton.LeftButton:
+            self._xform_drag = None
+            self.update()
+            return
+        if self._crop_mode and self._crop_drag_mode and event.button() == Qt.MouseButton.LeftButton:
+            self._crop_drag_mode = None
+            self._crop_rect = self._crop_rect.normalized().intersected(self.image.rect())
+            self.update()
+            return
         if not self._drawing or event.button() != Qt.MouseButton.LeftButton:
             return
         self._drawing = False
@@ -434,7 +1208,8 @@ class PaintCanvas(QWidget):
 
         if self.tool in ("line", "arrow", "rect", "roundrect", "ellipse"):
             self._push_undo()
-            p = QPainter(self.image)
+            tgt = self._active_target_image()
+            p = QPainter(tgt)
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             p.setPen(QPen(self.pen_color, self.pen_size, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             if self.fill_shapes and self.tool in ("rect", "roundrect", "ellipse"):
@@ -451,8 +1226,7 @@ class PaintCanvas(QWidget):
             elif self.tool == "ellipse":
                 p.drawEllipse(r)
             p.end()
-            self.update()
-            self._mark_modified(True)
+            self._finish_layer_edit()
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -491,6 +1265,46 @@ class PaintCanvas(QWidget):
             pen = QPen(QColor("#66D9EF"), 1, Qt.PenStyle.DashLine)
             p.setPen(pen)
             p.drawRect(self._selection_rect)
+
+        if self._crop_mode and not self._crop_rect.isNull():
+            cr = self._crop_rect.normalized().intersected(self.image.rect())
+            mask_col = QColor(0, 0, 0, 140)
+            p.fillRect(0, 0, self.image.width(), cr.top(), mask_col)
+            p.fillRect(0, cr.bottom() + 1, self.image.width(), self.image.height() - cr.bottom() - 1, mask_col)
+            p.fillRect(0, cr.top(), cr.left(), cr.height(), mask_col)
+            p.fillRect(cr.right() + 1, cr.top(), self.image.width() - cr.right() - 1, cr.height(), mask_col)
+
+            p.setPen(QPen(QColor("#A6E22E"), 2, Qt.PenStyle.SolidLine))
+            p.drawRect(cr)
+            hs = max(4, int(6 / max(0.2, self.zoom)))
+            p.fillRect(cr.left() - hs, cr.top() - hs, hs * 2, hs * 2, QColor("#A6E22E"))
+            p.fillRect(cr.right() - hs, cr.top() - hs, hs * 2, hs * 2, QColor("#A6E22E"))
+            p.fillRect(cr.left() - hs, cr.bottom() - hs, hs * 2, hs * 2, QColor("#A6E22E"))
+            p.fillRect(cr.right() - hs, cr.bottom() - hs, hs * 2, hs * 2, QColor("#A6E22E"))
+
+            p.setPen(QColor("#F8F8F2"))
+            p.setFont(QFont("Consolas", max(8, min(72, int(9 / max(0.5, self.zoom)))), QFont.Weight.Bold))
+            p.drawText(cr.left() + 4, max(12, cr.top() - 4), f"Crop: {cr.width()}x{cr.height()}px")
+
+        if self._xform_active and not self._xform_rect.isNull():
+            r = self._xform_rect.normalized()
+            p.save()
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            p.setTransform(self._build_xform_matrix(), True)
+            p.drawImage(0, 0, self._xform_source)
+            p.restore()
+
+            p.setPen(QPen(QColor("#66D9EF"), 2, Qt.PenStyle.SolidLine))
+            p.drawRect(r)
+            hs = max(4, int(5 / max(0.2, self.zoom)))
+            handles = self._xform_handles(r)
+            for name, hpt in handles.items():
+                if name == "rot":
+                    p.drawLine(r.center().x(), r.top(), hpt.x(), hpt.y())
+                    p.setBrush(QColor("#FD971F"))
+                    p.drawEllipse(hpt, hs, hs)
+                else:
+                    p.fillRect(hpt.x() - hs, hpt.y() - hs, hs * 2, hs * 2, QColor("#66D9EF"))
         p.end()
 
     def save_file(self, path=None):
@@ -511,16 +1325,29 @@ class ImageEditorContainer(QWidget):
     def __init__(self, file_path, parent=None):
         super().__init__(parent)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._tip_timer = QTimer(self)
+        self._tip_timer.setSingleShot(True)
+        self._tip_timer.setInterval(2000)
+        self._tip_timer.timeout.connect(self._show_pending_tooltip)
+        self._pending_tip_widget = None
+        self._pending_tip_text = ""
+
         self.canvas = PaintCanvas(file_path, self)
         self.canvas.modified_changed.connect(self.modificationChanged.emit)
         self.canvas.color_picked.connect(self._set_color)
 
         # Direct widget-scoped shortcuts so Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y, Ctrl+C/V, Delete always fire on image tabs
         self._bind_shortcut("Ctrl+Y", self.canvas.redo)
+        self._bind_shortcut("Ctrl+Alt+Z", self.canvas.undo)
+        self._bind_shortcut("Ctrl+X", self.canvas.cut_to_clipboard)
         self._bind_shortcut("Ctrl+C", self.canvas.copy_to_clipboard)
         self._bind_shortcut("Ctrl+V", self.canvas.paste_from_clipboard)
         self._bind_shortcut("Delete", self.canvas.clear_selection)
         self._bind_shortcut("Escape", self._clear_selection)
+        self._bind_shortcut("Ctrl+A", self.canvas.select_all)
+        self._bind_shortcut("Ctrl+D", self.canvas.deselect)
+        self._bind_shortcut("V", lambda: self._select_tool("move"))
+        self._bind_shortcut("Ctrl+T", self.canvas.start_transform)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -535,47 +1362,51 @@ class ImageEditorContainer(QWidget):
 
         self.tool_buttons = {}
         tools = [
-            ("select", "Select"),
-            ("brush", "Brush"),
-            ("pencil", "Pencil"),
-            ("line", "Line"),
-            ("arrow", "Arrow"),
-            ("rect", "Rect"),
-            ("roundrect", "RoundRect"),
-            ("ellipse", "Circle"),
-            ("text", "Text"),
-            ("fill", "Fill"),
-            ("eraser", "Eraser"),
-            ("picker", "Picker"),
+            ("move", "Move", "Move Tool (V) — Drag to move active layer"),
+            ("select", "Select", "Rectangular selection marquee"),
+            ("brush", "Brush", "Smooth freehand brush"),
+            ("pencil", "Pencil", "1px crisp pixel pencil"),
+            ("line", "Line", "Straight line segment"),
+            ("arrow", "Arrow", "Directional arrow line"),
+            ("rect", "Rectangle", "Rectangle shape"),
+            ("roundrect", "Rounded Rect", "Rounded rectangle shape"),
+            ("ellipse", "Circle / Ellipse", "Ellipse or circle shape"),
+            ("text", "Text", "Place text on canvas"),
+            ("fill", "Bucket Fill", "Flood-fill contiguous area"),
+            ("eraser", "Eraser", "Erase to transparent"),
+            ("picker", "Color Picker", "Sample color from image"),
         ]
-        for tid, label in tools:
-            btn = QPushButton(label)
+        for tid, label, desc in tools:
+            btn = QPushButton()
+            btn.setIcon(self._make_tool_icon(tid))
+            btn.setFixedSize(26, 26)
             btn.setCheckable(True)
             btn.setChecked(tid == "brush")
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             btn.setStyleSheet(
-                "QPushButton { background: #2D2E2A; color: #F8F8F2; padding: 4px 7px; font-size: 11px; border-radius: 3px; }"
-                "QPushButton:checked { background: #A6E22E; color: #1E1F1C; font-weight: bold; }"
+                "QPushButton { background: #2D2E2A; color: #F8F8F2; padding: 2px; border-radius: 3px; }"
+                "QPushButton:checked { background: #A6E22E; color: #1E1F1C; }"
                 "QPushButton:hover { background: #3E3D32; }"
             )
             btn.clicked.connect(lambda checked=False, t=tid: self._select_tool(t))
+            self._attach_delayed_tooltip(btn, f"{label} — {desc}")
             self.tool_buttons[tid] = btn
             tb1.addWidget(btn)
 
-        chk_fill = QCheckBox("Fill")
-        chk_fill.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        chk_fill.setStyleSheet("color: #CFCFC2; font-size: 11px; padding-left: 4px;")
-        chk_fill.toggled.connect(lambda v: setattr(self.canvas, "fill_shapes", v))
-        tb1.addWidget(chk_fill)
+        self.chk_fill = QCheckBox("Fill")
+        self.chk_fill.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.chk_fill.setStyleSheet("color: #CFCFC2; font-size: 11px; padding-left: 4px;")
+        self.chk_fill.toggled.connect(lambda v: setattr(self.canvas, "fill_shapes", v))
+        tb1.addWidget(self.chk_fill)
 
-        size_spin = QSpinBox()
-        size_spin.setRange(1, 80)
-        size_spin.setValue(4)
-        size_spin.setSuffix("px")
-        size_spin.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-        size_spin.setStyleSheet("background: #2D2E2A; color: #F8F8F2; border: 1px solid #49483E; padding: 2px 4px;")
-        size_spin.valueChanged.connect(lambda v: setattr(self.canvas, "pen_size", v))
-        tb1.addWidget(size_spin)
+        self.size_spin = QSpinBox()
+        self.size_spin.setRange(1, 80)
+        self.size_spin.setValue(4)
+        self.size_spin.setSuffix("px")
+        self.size_spin.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.size_spin.setStyleSheet("background: #2D2E2A; color: #F8F8F2; border: 1px solid #49483E; padding: 2px 4px;")
+        self.size_spin.valueChanged.connect(lambda v: setattr(self.canvas, "pen_size", v))
+        tb1.addWidget(self.size_spin)
 
         tb1.addStretch(1)
         layout.addWidget(row1)
@@ -602,25 +1433,49 @@ class ImageEditorContainer(QWidget):
         tb2.addWidget(self.color_btn)
 
         actions = [
-            ("Undo", self.canvas.undo),
-            ("Redo", self.canvas.redo),
-            ("Crop", self.canvas.crop_to_selection),
-            ("Resize", self.canvas.resize_image),
-            ("Rotate L", lambda: self.canvas.rotate(-90)),
-            ("Rotate R", lambda: self.canvas.rotate(90)),
-            ("Flip H", lambda: self.canvas.flip(True)),
-            ("Flip V", lambda: self.canvas.flip(False)),
-            ("Gray", self.canvas.apply_grayscale),
-            ("Invert", self.canvas.apply_invert),
-            ("Zoom -", lambda: self.canvas.set_zoom(self.canvas.zoom - 0.2)),
-            ("100%", lambda: self.canvas.set_zoom(1.0)),
-            ("Zoom +", lambda: self.canvas.set_zoom(self.canvas.zoom + 0.2)),
+            ("undo", "Undo (Ctrl+Alt+Z)", self.canvas.undo),
+            ("redo", "Redo (Ctrl+Shift+Z)", self.canvas.redo),
+            ("crop_box", "Crop Box — Show adjustable crop frame", self.canvas.start_crop_mode),
+            ("apply_crop", "Apply Crop (Enter)", self.canvas.apply_crop),
+            ("cancel_crop", "Cancel Crop (Esc)", self.canvas.cancel_crop),
+            ("transform", "Free Transform (Ctrl+T) — Move, scale, rotate selection or layer", self.canvas.start_transform),
+            ("apply_xform", "Apply Transform (Enter)", self.canvas.apply_transform),
+            ("cancel_xform", "Cancel Transform (Esc)", self.canvas.cancel_transform),
+            ("resize", "Resize Image — Pixels or % scale", self.canvas.resize_image),
+            ("rot_l", "Rotate 90° Left", lambda: self.canvas.rotate(-90)),
+            ("rot_r", "Rotate 90° Right", lambda: self.canvas.rotate(90)),
+            ("flip_h", "Flip Horizontal", lambda: self.canvas.flip(True)),
+            ("flip_v", "Flip Vertical", lambda: self.canvas.flip(False)),
+            ("gray", "Grayscale", self.canvas.apply_grayscale),
+            ("invert", "Invert Colors", self.canvas.apply_invert),
+            ("zoom_out", "Zoom Out", lambda: self.canvas.set_zoom(self.canvas.zoom - 0.2)),
+            ("zoom_100", "Reset Zoom (100%)", lambda: self.canvas.set_zoom(1.0)),
+            ("zoom_in", "Zoom In", lambda: self.canvas.set_zoom(self.canvas.zoom + 0.2)),
         ]
-        for label, fn in actions:
-            b = QPushButton(label)
+        def _add_sep():
+            sep = QWidget()
+            sep.setFixedSize(1, 18)
+            sep.setStyleSheet("background-color: #3E3D32; margin: 0 2px;")
+            tb2.addWidget(sep)
+
+        _add_sep()
+        self.action_buttons = {}
+        sep_before = {"crop_box", "resize", "gray", "zoom_out"}
+        for aid, tip, fn in actions:
+            if aid in sep_before:
+                _add_sep()
+            b = QPushButton()
+            b.setIcon(self._make_tool_icon(aid))
+            b.setFixedSize(26, 24)
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            b.setStyleSheet("background: #2D2E2A; color: #CFCFC2; font-size: 11px; padding: 3px 7px; border-radius: 3px;")
+            b.setStyleSheet(
+                "QPushButton { background: #2D2E2A; color: #CFCFC2; padding: 2px; border-radius: 3px; }"
+                "QPushButton:hover { background: #3E3D32; }"
+                "QPushButton:disabled { background: #23241F; opacity: 0.35; }"
+            )
             b.clicked.connect(fn)
+            self._attach_delayed_tooltip(b, tip)
+            self.action_buttons[aid] = b
             tb2.addWidget(b)
 
         tb2.addStretch(1)
@@ -629,16 +1484,96 @@ class ImageEditorContainer(QWidget):
         self.info_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.info_lbl.setStyleSheet("color: #8F908A; font-size: 11px;")
         self.canvas.status_changed.connect(self.info_lbl.setText)
+        self.canvas.status_changed.connect(lambda *_: self._update_toolbar_context())
+        self.canvas.modified_changed.connect(lambda *_: self._update_toolbar_context())
         tb2.addWidget(self.info_lbl)
 
         layout.addWidget(row2)
+
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
 
         scroll = QScrollArea()
         scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
         scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         scroll.setStyleSheet("QScrollArea { background-color: #191A16; border: none; }")
         scroll.setWidget(self.canvas)
-        layout.addWidget(scroll, 1)
+        body.addWidget(scroll, 1)
+
+        # Layers panel (Photoshop-style top-to-bottom stack)
+        self.layers_panel = QWidget()
+        self.layers_panel.setFixedWidth(210)
+        self.layers_panel.setStyleSheet("background-color: #1E1F1C; border-left: 1px solid #3E3D32;")
+        l_lay = QVBoxLayout(self.layers_panel)
+        l_lay.setContentsMargins(8, 8, 8, 8)
+        l_lay.setSpacing(6)
+
+        l_hdr = QLabel("LAYERS")
+        l_hdr.setStyleSheet("color: #75715E; font-weight: bold; font-size: 11px;")
+        l_lay.addWidget(l_hdr)
+
+        blend_row = QHBoxLayout()
+        b_lbl = QLabel("Blend:")
+        b_lbl.setStyleSheet("color: #CFCFC2; font-size: 11px;")
+        self.blend_combo = QComboBox()
+        self.blend_combo.addItems(["Normal", "Multiply", "Screen", "Overlay", "Darken", "Lighten"])
+        self.blend_combo.setStyleSheet("background: #2D2E2A; color: #F8F8F2; font-size: 11px; padding: 2px;")
+        self.blend_combo.currentTextChanged.connect(self._on_layer_blend_changed)
+        blend_row.addWidget(b_lbl)
+        blend_row.addWidget(self.blend_combo, 1)
+        l_lay.addLayout(blend_row)
+
+        self.opacity_lbl = QLabel("Opacity: 100%")
+        self.opacity_lbl.setStyleSheet("color: #CFCFC2; font-size: 11px;")
+        l_lay.addWidget(self.opacity_lbl)
+
+        self.opacity_slider = QSlider(Qt.Orientation.Horizontal)
+        self.opacity_slider.setRange(0, 100)
+        self.opacity_slider.setValue(100)
+        self.opacity_slider.valueChanged.connect(self._on_layer_opacity_changed)
+        l_lay.addWidget(self.opacity_slider)
+
+        self.layer_list = QListWidget()
+        self.layer_list.setStyleSheet(
+            "QListWidget { background: #272822; color: #F8F8F2; border: 1px solid #3E3D32; font-size: 11px; }"
+            "QListWidget::item { padding: 4px; }"
+            "QListWidget::item:selected { background: #3E3D32; color: #A6E22E; }"
+        )
+        self.layer_list.currentRowChanged.connect(self._on_layer_selected)
+        self.layer_list.itemChanged.connect(self._on_layer_item_changed)
+        self.layer_list.itemDoubleClicked.connect(lambda *_: self._rename_layer_ui())
+        l_lay.addWidget(self.layer_list, 1)
+
+        btn_r1 = QHBoxLayout()
+        for txt, cb in [("+ Layer", self._add_layer_ui), ("Dup", self._dup_layer_ui), ("Del", self._del_layer_ui)]:
+            b = QPushButton(txt)
+            b.setStyleSheet("background: #2D2E2A; color: #CFCFC2; font-size: 10px; padding: 3px;")
+            b.clicked.connect(cb)
+            btn_r1.addWidget(b)
+        l_lay.addLayout(btn_r1)
+
+        btn_r2 = QHBoxLayout()
+        for txt, cb in [("Up", lambda: self._move_layer_ui(1)), ("Down", lambda: self._move_layer_ui(-1)), ("Rename", self._rename_layer_ui)]:
+            b = QPushButton(txt)
+            b.setStyleSheet("background: #2D2E2A; color: #CFCFC2; font-size: 10px; padding: 3px;")
+            b.clicked.connect(cb)
+            btn_r2.addWidget(b)
+        l_lay.addLayout(btn_r2)
+
+        btn_r3 = QHBoxLayout()
+        for txt, cb in [("Merge", self._merge_down_ui), ("Flatten", self._flatten_ui)]:
+            b = QPushButton(txt)
+            b.setStyleSheet("background: #2D2E2A; color: #CFCFC2; font-size: 10px; padding: 3px;")
+            b.clicked.connect(cb)
+            btn_r3.addWidget(b)
+        l_lay.addLayout(btn_r3)
+
+        body.addWidget(self.layers_panel)
+
+        layout.addLayout(body, 1)
+        self.canvas.layers_changed.connect(self._refresh_layers_ui)
+        self._refresh_layers_ui()
 
     def _bind_shortcut(self, key_seq, callback):
         sc = QShortcut(QKeySequence(key_seq), self)
@@ -670,6 +1605,27 @@ class ImageEditorContainer(QWidget):
         self.canvas.tool = tool_id
         for tid, btn in self.tool_buttons.items():
             btn.setChecked(tid == tool_id)
+        self._update_toolbar_context()
+
+    def _update_toolbar_context(self):
+        tool = self.canvas.tool
+        crop_on = bool(getattr(self.canvas, "_crop_mode", False))
+        xform_on = bool(getattr(self.canvas, "_xform_active", False))
+
+        self.chk_fill.setVisible(tool in ("rect", "roundrect", "ellipse"))
+        self.size_spin.setVisible(tool in ("brush", "line", "arrow", "rect", "roundrect", "ellipse", "text", "eraser"))
+
+        ab = getattr(self, "action_buttons", {})
+        for k in ("apply_crop", "cancel_crop"):
+            if k in ab:
+                ab[k].setVisible(crop_on)
+        for k in ("apply_xform", "cancel_xform"):
+            if k in ab:
+                ab[k].setVisible(xform_on)
+        if "undo" in ab:
+            ab["undo"].setEnabled(len(getattr(self.canvas, "_undo_stack", [])) > 0)
+        if "redo" in ab:
+            ab["redo"].setEnabled(len(getattr(self.canvas, "_redo_stack", [])) > 0)
         self.canvas.setFocus()
 
     def _set_color(self, color):
@@ -682,3 +1638,239 @@ class ImageEditorContainer(QWidget):
         col = QColorDialog.getColor(self.canvas.pen_color, self, "Select Brush Color")
         if col.isValid():
             self._set_color(col)
+    def layers(self):
+        return self.canvas.layers
+
+    def _refresh_layers_ui(self):
+        if not hasattr(self, "layer_list"):
+            return
+        self.layer_list.blockSignals(True)
+        self.layer_list.clear()
+        total = len(self.canvas.layers)
+        for idx in range(total - 1, -1, -1):
+            lyr = self.canvas.layers[idx]
+            it = QListWidgetItem(f"{lyr['name']} ({lyr.get('opacity', 100)}%)")
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            it.setCheckState(Qt.CheckState.Checked if lyr.get("visible", True) else Qt.CheckState.Unchecked)
+            it.setData(Qt.ItemDataRole.UserRole, idx)
+            self.layer_list.addItem(it)
+        active_row = (total - 1) - self.canvas.active_layer_idx
+        if 0 <= active_row < total:
+            self.layer_list.setCurrentRow(active_row)
+            cur = self.canvas.layers[self.canvas.active_layer_idx]
+            self.opacity_slider.blockSignals(True)
+            self.opacity_slider.setValue(cur.get("opacity", 100))
+            self.opacity_lbl.setText(f"Opacity: {cur.get('opacity', 100)}%")
+            self.opacity_slider.blockSignals(False)
+            self.blend_combo.blockSignals(True)
+            self.blend_combo.setCurrentText(cur.get("blend", "Normal"))
+            self.blend_combo.blockSignals(False)
+        self.layer_list.blockSignals(False)
+
+    def _on_layer_selected(self, row):
+        if row < 0 or row >= len(self.canvas.layers):
+            return
+        idx = (len(self.canvas.layers) - 1) - row
+        if idx != self.canvas.active_layer_idx:
+            if self.canvas._xform_active:
+                self.canvas.apply_transform()
+            self.canvas.active_layer_idx = idx
+            cur = self.canvas.layers[idx]
+            self.opacity_slider.blockSignals(True)
+            self.opacity_slider.setValue(cur.get("opacity", 100))
+            self.opacity_lbl.setText(f"Opacity: {cur.get('opacity', 100)}%")
+            self.opacity_slider.blockSignals(False)
+            self.blend_combo.blockSignals(True)
+            self.blend_combo.setCurrentText(cur.get("blend", "Normal"))
+            self.blend_combo.blockSignals(False)
+
+    def _on_layer_item_changed(self, item):
+        idx = item.data(Qt.ItemDataRole.UserRole)
+        if idx is not None and 0 <= idx < len(self.canvas.layers):
+            self.canvas.layers[idx]["visible"] = (item.checkState() == Qt.CheckState.Checked)
+            self.canvas.composite_layers()
+            self.canvas._mark_modified(True)
+
+    def _on_layer_opacity_changed(self, val):
+        idx = self.canvas.active_layer_idx
+        if 0 <= idx < len(self.canvas.layers):
+            self.canvas.layers[idx]["opacity"] = val
+            self.opacity_lbl.setText(f"Opacity: {val}%")
+            self.canvas.composite_layers()
+            self.canvas._mark_modified(True)
+            self._refresh_layers_ui()
+
+    def _on_layer_blend_changed(self, mode):
+        idx = self.canvas.active_layer_idx
+        if 0 <= idx < len(self.canvas.layers):
+            self.canvas.layers[idx]["blend"] = mode
+            self.canvas.composite_layers()
+            self.canvas._mark_modified(True)
+
+    def _add_layer_ui(self):
+        self.canvas.add_layer()
+
+    def _dup_layer_ui(self):
+        self.canvas.duplicate_layer()
+
+    def _del_layer_ui(self):
+        self.canvas.delete_layer()
+
+    def _move_layer_ui(self, delta):
+        self.canvas.move_layer(delta)
+
+    def _rename_layer_ui(self):
+        idx = self.canvas.active_layer_idx
+        if 0 <= idx < len(self.canvas.layers):
+            cur_name = self.canvas.layers[idx]["name"]
+            new_name, ok = QInputDialog.getText(self, "Rename Layer", "Layer name:", text=cur_name)
+            if ok and new_name.strip():
+                self.canvas.rename_layer(idx, new_name.strip())
+
+    def _merge_down_ui(self):
+        self.canvas.merge_down_layer()
+
+    def _flatten_ui(self):
+        self.canvas.flatten_layers()
+
+    def _attach_delayed_tooltip(self, widget, text):
+        widget.setProperty("delayed_tip", text)
+        widget.installEventFilter(self)
+
+    def _show_pending_tooltip(self):
+        w = self._pending_tip_widget
+        if w is not None and w.isVisible() and self._pending_tip_text:
+            pos = w.mapToGlobal(QPoint(0, w.height() + 4))
+            QToolTip.showText(pos, self._pending_tip_text, w)
+
+    def eventFilter(self, obj, event):
+        tip = obj.property("delayed_tip") if isinstance(obj, QWidget) else None
+        if tip:
+            if event.type() == QEvent.Type.Enter:
+                self._pending_tip_widget = obj
+                self._pending_tip_text = str(tip)
+                self._tip_timer.start()
+            elif event.type() in (QEvent.Type.Leave, QEvent.Type.MouseButtonPress):
+                self._tip_timer.stop()
+                if self._pending_tip_widget is obj:
+                    self._pending_tip_widget = None
+                QToolTip.hideText()
+        return super().eventFilter(obj, event)
+
+    def _make_tool_icon(self, kind):
+        pm = QImage(16, 16, QImage.Format.Format_ARGB32)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor("#F8F8F2"), 1.4))
+
+        if kind == "select":
+            p.setPen(QPen(QColor("#66D9EF"), 1.3, Qt.PenStyle.DashLine))
+            p.drawRect(2, 3, 12, 10)
+        elif kind == "brush":
+            p.drawLine(3, 13, 11, 5)
+            p.setBrush(QColor("#A6E22E"))
+            p.drawEllipse(9, 2, 5, 5)
+        elif kind == "pencil":
+            p.drawLine(3, 13, 13, 3)
+        elif kind == "line":
+            p.drawLine(3, 13, 13, 3)
+        elif kind == "arrow":
+            p.drawLine(2, 13, 13, 3)
+            p.drawLine(8, 3, 13, 3)
+            p.drawLine(13, 3, 13, 8)
+        elif kind == "rect":
+            p.drawRect(2, 3, 12, 10)
+        elif kind == "roundrect":
+            p.drawRoundedRect(2, 3, 12, 10, 3, 3)
+        elif kind == "ellipse":
+            p.drawEllipse(2, 3, 12, 10)
+        elif kind == "move":
+            p.drawLine(8, 2, 8, 14)
+            p.drawLine(2, 8, 14, 8)
+            p.drawLine(8, 2, 6, 4)
+            p.drawLine(8, 2, 10, 4)
+            p.drawLine(8, 14, 6, 12)
+            p.drawLine(8, 14, 10, 12)
+            p.drawLine(2, 8, 4, 6)
+            p.drawLine(2, 8, 4, 10)
+            p.drawLine(14, 8, 12, 6)
+            p.drawLine(14, 8, 12, 10)
+        elif kind == "text":
+            p.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+            p.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, "T")
+        elif kind == "fill":
+            p.drawRect(3, 6, 8, 7)
+            p.drawLine(12, 10, 12, 14)
+        elif kind == "eraser":
+            p.setBrush(QColor("#F92672"))
+            p.drawPolygon(QPolygonF([QPointF(3, 11), QPointF(9, 4), QPointF(13, 8), QPointF(7, 13)]))
+        elif kind == "picker":
+            p.drawLine(4, 12, 12, 4)
+            p.drawEllipse(10, 2, 4, 4)
+        elif kind == "undo":
+            p.drawArc(3, 5, 10, 8, 0, 180 * 16)
+            p.drawLine(3, 9, 6, 6)
+        elif kind == "redo":
+            p.drawArc(3, 5, 10, 8, 0, 180 * 16)
+            p.drawLine(13, 9, 10, 6)
+        elif kind == "crop_box":
+            p.setPen(QPen(QColor("#A6E22E"), 1.4))
+            p.drawRect(3, 3, 10, 10)
+        elif kind == "apply_crop":
+            p.setPen(QPen(QColor("#A6E22E"), 1.8))
+            p.drawLine(3, 8, 7, 12)
+            p.drawLine(7, 12, 13, 4)
+        elif kind == "transform":
+            p.setPen(QPen(QColor("#66D9EF"), 1.4, Qt.PenStyle.DashLine))
+            p.drawRect(3, 3, 10, 10)
+            p.setPen(QPen(QColor("#FD971F"), 1.5))
+            p.drawEllipse(11, 1, 4, 4)
+        elif kind == "apply_xform":
+            p.setPen(QPen(QColor("#66D9EF"), 1.8))
+            p.drawLine(3, 8, 7, 12)
+            p.drawLine(7, 12, 13, 4)
+        elif kind == "cancel_xform":
+            p.setPen(QPen(QColor("#F92672"), 1.8))
+            p.drawLine(4, 4, 12, 12)
+            p.drawLine(12, 4, 4, 12)
+        elif kind == "cancel_crop":
+            p.setPen(QPen(QColor("#F92672"), 1.8))
+            p.drawLine(4, 4, 12, 12)
+            p.drawLine(12, 4, 4, 12)
+        elif kind == "resize":
+            p.drawRect(2, 4, 7, 7)
+            p.drawRect(7, 2, 7, 7)
+        elif kind == "rot_l":
+            p.drawArc(3, 3, 10, 10, 30 * 16, 260 * 16)
+        elif kind == "rot_r":
+            p.drawArc(3, 3, 10, 10, -30 * 16, -260 * 16)
+        elif kind == "flip_h":
+            p.drawLine(8, 2, 8, 14)
+            p.drawLine(3, 8, 6, 6)
+            p.drawLine(13, 8, 10, 6)
+        elif kind == "flip_v":
+            p.drawLine(2, 8, 14, 8)
+            p.drawLine(8, 3, 6, 6)
+            p.drawLine(8, 13, 6, 10)
+        elif kind == "gray":
+            p.fillRect(3, 3, 5, 10, QColor("#CCCCCC"))
+            p.fillRect(8, 3, 5, 10, QColor("#666666"))
+        elif kind == "invert":
+            p.drawEllipse(3, 3, 10, 10)
+            p.drawLine(8, 3, 8, 13)
+        elif kind == "zoom_out":
+            p.drawEllipse(3, 3, 8, 8)
+            p.drawLine(10, 10, 14, 14)
+            p.drawLine(5, 7, 9, 7)
+        elif kind == "zoom_100":
+            p.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
+            p.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, "1:1")
+        elif kind == "zoom_in":
+            p.drawEllipse(3, 3, 8, 8)
+            p.drawLine(10, 10, 14, 14)
+            p.drawLine(7, 5, 7, 9)
+            p.drawLine(5, 7, 9, 7)
+
+        p.end()
+        return QIcon(QPixmap.fromImage(pm))
