@@ -1,0 +1,31 @@
+# 09 — Microsoft Store release plan
+Last checked against code: 2026-11-27 (commit b5460df). This is a PLAN: nothing below is built yet except the `.gitignore` entries.
+
+## Goal
+Publish LitePad on the Microsoft Store, publisher shown as "Smartupworld".
+
+## Blocker 1 — where files are written (must fix first)
+Today these are written beside the program files: `settings.json`, `keybindings.json`, `session.json`, `litepad_brain.json`, and plugins are read from `Packages/`. In a Store (MSIX) install the program folder is read-only, so saves fail silently.
+Fix: create one helper `user_data_dir()` returning `%LOCALAPPDATA%\LitePad\` (create if missing); use it in `litepad.py` (3 constants) and `neural_engine.py` (`BRAIN_FILE`); on first run copy defaults from the program folder; keep `Packages/` (bundled) plus a user `Packages/` in the data dir.
+
+## Needed before packaging
+- App icon (.ico plus Store tile PNG sizes), version constant, About dialog, LICENSE, user README.
+- Privacy policy URL (app is offline; say no data collected). Store listing text, screenshots (at least 1; 1366x768 or larger).
+- Decide the plugin question (see 08).
+- Make sure startup is fast and the app does not need git, Python, or admin rights.
+
+## Build path (cheapest first)
+1. PyInstaller one-folder build: `pyinstaller --noconsole --name LitePad --icon <ico> litepad.py` (outputs `dist/`, `build/`, `*.spec` — all ignored by git).
+2. Test the exe on a clean Windows PC/VM.
+3. Wrap as MSIX (MSIX Packaging Tool, or `makeappx`) with a manifest; identity values come from Partner Center (Package/Identity/Name, Publisher CN, Publisher display name).
+4. Test with Windows App Certification Kit (WACK).
+5. Submit in Partner Center.
+
+## Owner actions (only the owner can do)
+- Create / verify a Microsoft Partner Center developer account (one-time registration fee; check current price on the Partner Center page).
+- Reserve the app name "LitePad" (check it is free; have a backup name).
+- Provide the identity values Partner Center gives (Package name, Publisher ID) so the AI can put them in the manifest.
+
+## Open questions
+- Name conflicts: confirm "LitePad" is not already taken on the Store.
+- Size: PyQt6 + QScintilla exe is large (tens of MB); acceptable for Store.
