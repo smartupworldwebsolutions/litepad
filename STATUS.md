@@ -19,7 +19,7 @@ Last updated: 2026-11-28 (base b09ea1a plus the minimap-sync / storage / hover-p
 - Minimap: large-file guard, `clear_errors()`, empty-text clearing, no scan restarts on cursor/scroll in manual mode, zero-size/hidden painter guard (details: blueprint 06).
 
 ## Not done yet
-- No version number, no `LICENSE`, no user README (app icon files exist: `icon.ico/png/jpg`; check they are wired into the build).
+- No version number, no `LICENSE`, no user README (app icon files: `icon.ico` multi-size 16-256 px, `icon.png` 256 px; check they are wired into the build).
 - MSIX packaging and Microsoft Store submission not done. PyInstaller `--onedir` builds are made on the owner's PC (outputs git-ignored); not verified by the AI.
 - Automated tests: 45 (linter, storage, headless Qt state/session/popup). Not covered: real-display behaviour, MSIX/Store paths.
 
@@ -52,6 +52,7 @@ Last updated: 2026-11-28 (base b09ea1a plus the minimap-sync / storage / hover-p
 4. MSIX package + WACK test + Partner Center submission.
 
 ## Changelog (newest first, one line each)
+- 2026-11-28: Icons slimmed: `icon.png` 3 MB -> 256 px (66 KB), `icon.ico` now 16-256 px multi-size, `icon.jpg` removed, 2048 px master kept at `assets/icon-master-2048.png` (Store logo source; never load it in the app). Old big files remain in git history.
 - 2026-11-28: Indexer keeps scanning definitions past the 12,000-file list cap, skips uploads/cache folders; status bar shows symbol count; 3 new tests (48 total).
 - 2026-11-28: Minimap/error sync for inactive panes (`_schedule_lint`/`_run_pending_lint`/`_lint_background`); fixed empty-pane-is-falsy bug in `new_tab`/`current_container`/`close_active_tab`; new `storage.py` (atomic writes, safe data folder); `restore_session` hardened; Sublime-style hover definitions popup; 26 new tests (45 total).
 - 2026-11-28: Rewrote `AI_GUIDE.md` (owner rules, start/finish routine, code map, traps) and added blueprint 10 (testing and workflow); added `tests/samples/page_missing_gt.php`.

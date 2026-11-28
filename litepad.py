@@ -2002,7 +2002,7 @@ if __name__ == "__main__":
             pass
     app = QApplication(sys.argv)
     app_icon = None
-    for name in ("icon.ico", "icon.png", "icon.jpg"):
+    for name in ("icon.ico", "icon.png"):
         fp = os.path.join(BASE_DIR, name)
         if os.path.isfile(fp):
             ic = QIcon(fp)
