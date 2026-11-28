@@ -1,7 +1,9 @@
 # LitePad Blueprint — Index
 
+Start with `../../AI_GUIDE.md` (rules, traps, how to maintain this blueprint), then `../../STATUS.md`.
+
 This index only points to the sections. Each section is complete on its own: read the FULL section for the area you will touch, then the real code.
-Sections 03, 04, 05, 06 and 09 last checked against code at commit 276bfb7 plus the minimap guard commit (2026-11-28). Sections 01, 02, 07, 08 were last checked at b5460df (2026-11-27) and still match, except the small notes added in 01.
+Sections 03, 04, 05, 06, 09 and 10 last checked against code at commit 276bfb7 plus the minimap guard commit (2026-11-28). Sections 01, 02, 07, 08 were last checked at b5460df (2026-11-27) and still match, except the small notes added in 01.
 
 | # | Section | Files | Read when you touch |
 |---|---------|-------|---------------------|
@@ -14,6 +16,7 @@ Sections 03, 04, 05, 06 and 09 last checked against code at commit 276bfb7 plus 
 | 07 | [Image editor](07-image-editor.md) | `image_editor.py` | image tabs |
 | 08 | [Plugins](08-plugins.md) | `plugin_loader.py`, `Packages/` | extending the app |
 | 09 | [Store release](09-store-release.md) | (plan; no code yet) | packaging, Store submission, file locations |
+| 10 | [Testing and workflow](10-testing-workflow.md) | `tests/` | running tests, manual checklist, commit/push routine |
 
 ## Error-state flow (cross-module; read before touching tabs, panes, linter or minimap)
 Per-editor error state is keyed by `id(editor)` (text tabs) or `id(container)` (image tabs) inside `NeuralCodeBrain.editor_states` (see 03).

@@ -47,6 +47,7 @@ Last updated: 2026-11-28 (code at commit 56c3cc5 plus the tag-diagnostics commit
 4. MSIX package + WACK test + Partner Center submission.
 
 ## Changelog (newest first, one line each)
+- 2026-11-28: Rewrote `AI_GUIDE.md` (owner rules, start/finish routine, code map, traps) and added blueprint 10 (testing and workflow); added `tests/samples/page_missing_gt.php`.
 - 2026-11-28: Linter tag diagnostics: missing `>` reported on the opening line, mismatched closing tags also mark the unclosed opening tag(s), PHP-aware masking; wider HTML detection for PHP files; added `tests/` (pytest, 19 tests).
 - 2026-11-28: Minimap guards (large file, empty text, zero-size painter, `clear_errors()`), litepad.py uses `clear_errors()` on resets, `.gitignore` secret patterns, STATUS + blueprint 01/03/04/05/06/09/INDEX updated.
 - 2026-11-28 (commit 276bfb7): per-editor error state, text-hash caching, large-file guards, state resets on tab/pane changes, first-open sidebar layout flush.
