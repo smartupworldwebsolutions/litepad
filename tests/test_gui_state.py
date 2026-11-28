@@ -200,3 +200,45 @@ def test_hover_popup_hidden_on_own_definition_and_unknown_words(app, tmp_path):
     assert not app._def_popup.isVisible()
     app._on_hover_dwell(ed, ed.positionFromLineIndex(0, 2), 10, 10)  # "php": not defined anywhere
     assert not app._def_popup.isVisible()
+
+
+def _wait_index(app, timeout_ms=5000):
+    import time
+    from PyQt6.QtCore import QCoreApplication
+    end = time.time() + timeout_ms / 1000
+    while app._index_workers and time.time() < end:
+        QCoreApplication.processEvents()
+        time.sleep(0.01)
+    QCoreApplication.processEvents()
+
+
+def test_folder_change_indexes_in_background(app, tmp_path):
+    (tmp_path / "a.php").write_text("<?php\nfunction bg_func() {}\n")
+    app._on_sidebar_folders_changed([str(tmp_path)])
+    _wait_index(app)
+    assert "bg_func" in app.indexer.definitions
+    assert any(full.endswith("a.php") for _, full in app.indexer.files)
+    app._train_timer.stop()
+
+
+def test_removing_all_folders_clears_index_instantly(app, tmp_path):
+    (tmp_path / "a.php").write_text("<?php\nfunction gone_func() {}\n")
+    app._on_sidebar_folders_changed([str(tmp_path)])
+    _wait_index(app)
+    app._on_sidebar_folders_changed([])
+    assert app.indexer.definitions == {}  # no waiting, no scan
+
+
+def test_stale_index_result_is_dropped(app, tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "o.php").write_text("<?php\nfunction old_func() {}\n")
+    keep = tmp_path / "keep"
+    keep.mkdir()
+    (keep / "k.php").write_text("<?php\nfunction new_func() {}\n")
+    app._on_sidebar_folders_changed([str(other)])
+    app._on_sidebar_folders_changed([str(keep)])  # removes 'other' straight away
+    _wait_index(app)
+    assert "new_func" in app.indexer.definitions
+    assert "old_func" not in app.indexer.definitions
+    app._train_timer.stop()

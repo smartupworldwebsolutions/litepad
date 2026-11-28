@@ -28,3 +28,10 @@ Reusable popup list: `QuickPalette(title, placeholder, items, on_select, symbols
 - Duplicate `SKIP_DIRS` in `buffer_index.py` and `project_search.py`: change both or unify.
 - Hover definitions (Sublime-style): `new_tab` sets `SCI_SETMOUSEDWELLTIME` (450 ms) and connects `SCN_DWELLSTART` -> `LitePadApp._on_hover_dwell(editor, pos, x, y)`: word under the mouse -> `indexer.lookup_definition` (hits on the hovered line of the same file are dropped) -> `DefinitionPopup.show_definitions` ("Definitions:" with clickable `file:line` links, max 8, click = `open_path_at_line`). Popup hides on text change, after `SCN_DWELLEND` (350 ms, cancelled while the mouse is over the popup) and when no definition is known. It only knows folders added in the sidebar. Indexing (`ProjectIndexer.index_folders`): the Ctrl+P file list is capped at `MAX_FILE_LIST` (12,000) but definition scanning continues until `MAX_SYMBOL_FILES` (40,000 code files, each <= 350 KB); `SKIP_DIRS` also skips `uploads`, `cache`, `upgrade`, `backups`. (Before 2026-11-28 the walk stopped at 12,000 files, so WordPress `wp-includes` functions like `have_posts` were never indexed.) Indexing runs on the UI thread; a very large tree may freeze the window briefly when a folder is added.
 - F12 Goto Definition uses the word under the cursor and the regex index; no language server.
+
+
+## Background indexing (checked against code 2026-11-28)
+- `_on_sidebar_folders_changed` -> `_start_indexing(folders)` bumps `_index_generation` and starts an `IndexWorker` (QThread) that builds a fresh `ProjectIndexer` with `neural_brain=None` and a `training_paths` list. No Qt widgets or the brain are touched in the thread.
+- `_on_index_done` swaps `self.indexer` only if the generation is still the newest (stale results dropped). Empty folder list clears the index at once, no scan.
+- `_train_step` (QTimer 30 ms) trains the brain on up to 4 queued files per tick, then saves once. Trap: never call `neural.train_text` from the worker thread.
+- `restore_session` also uses `_start_indexing`, so startup no longer waits for the scan. `closeEvent` waits up to 3 s per running worker.

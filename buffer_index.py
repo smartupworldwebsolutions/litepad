@@ -46,7 +46,9 @@ class ProjectIndexer:
         self.files = []
         self.definitions = {}  # symbol_name -> [(file_path, line_no), ...]
 
-    def index_folders(self, folder_paths, neural_brain=None, max_files=MAX_FILE_LIST, max_symbol_files=MAX_SYMBOL_FILES):
+    def index_folders(self, folder_paths, neural_brain=None, max_files=MAX_FILE_LIST, max_symbol_files=MAX_SYMBOL_FILES, training_paths=None):
+        # training_paths: optional list; when given (and no brain), the first 250 symbol files are
+        # appended so the UI thread can train the brain later in small chunks.
         self.files = []
         self.definitions = {}
         trained_files = 0
@@ -67,6 +69,8 @@ class ProjectIndexer:
                         continue
                     if self._index_file_symbols(full, neural_brain if trained_files < 250 else None):
                         scanned += 1
+                        if training_paths is not None and trained_files < 250:
+                            training_paths.append(full)
                     trained_files += 1
         if neural_brain is not None and trained_files > 0:
             neural_brain.save()

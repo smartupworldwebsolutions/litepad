@@ -2,7 +2,7 @@ import json
 import os
 import re
 import sys
-from PyQt6.QtCore import Qt, QPoint, QTimer, QEasingCurve, QVariantAnimation
+from PyQt6.QtCore import Qt, QPoint, QTimer, QEasingCurve, QVariantAnimation, QThread, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QIcon, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication,
@@ -749,6 +749,25 @@ class EditorTabContainer(QWidget):
         layout.addWidget(self.minimap)
 
 
+class IndexWorker(QThread):
+    """Scans folders on a background thread so the window never freezes (no Qt widgets touched here)."""
+    done = pyqtSignal(int, object, list)
+
+    def __init__(self, generation, folders, parent=None):
+        super().__init__(parent)
+        self.generation = generation
+        self.folders = list(folders)
+
+    def run(self):
+        indexer = ProjectIndexer()
+        training = []
+        try:
+            indexer.index_folders(self.folders, neural_brain=None, training_paths=training)
+        except Exception:
+            pass
+        self.done.emit(self.generation, indexer, training)
+
+
 class DefinitionPopup(QFrame):
     """Sublime-style hover popup: 'Definitions:' with clickable file:line links."""
 
@@ -820,6 +839,12 @@ class LitePadApp(QMainWindow):
         self.resize(1320, 820)
         self.neural = NeuralCodeBrain()
         self.indexer = ProjectIndexer()
+        self._index_generation = 0
+        self._index_workers = []
+        self._train_queue = []
+        self._train_timer = QTimer(self)
+        self._train_timer.setInterval(30)
+        self._train_timer.timeout.connect(self._train_step)
         self.settings = self.load_settings()
         self.hotkeys = self.load_hotkeys()
         self.actions_map = {}
@@ -1281,13 +1306,53 @@ class LitePadApp(QMainWindow):
         )
 
     def _on_sidebar_folders_changed(self, folders):
-        count = self.indexer.index_folders(folders, neural_brain=self.neural)
         self.neural.scan_workspace_frameworks(folders)
         self.project_search.set_folders(folders)
-        self.status.showMessage(
-            f"Workspace: {len(folders)} folder(s), {count} files listed, {len(self.indexer.definitions)} symbols indexed"
-        )
+        self._start_indexing(folders)
         self.save_session()
+
+    def _start_indexing(self, folders):
+        """Index in the background; only the newest request is applied."""
+        self._index_generation += 1
+        folders = list(folders)
+        if not folders:
+            self.indexer = ProjectIndexer()
+            self._train_queue = []
+            self.status.showMessage("Workspace: no folders")
+            return
+        self.status.showMessage(f"Workspace: indexing {len(folders)} folder(s)...")
+        w = IndexWorker(self._index_generation, folders, self)
+        w.done.connect(self._on_index_done)
+        w.finished.connect(lambda w=w: self._index_workers.remove(w) if w in self._index_workers else None)
+        self._index_workers.append(w)
+        w.start()
+
+    def _on_index_done(self, generation, indexer, training_paths):
+        if generation != self._index_generation:
+            return  # a newer request is running; drop this stale result
+        self.indexer = indexer
+        self._train_queue = list(training_paths)
+        if self._train_queue:
+            self._train_timer.start()
+        self.status.showMessage(
+            f"Workspace: {len(self.sidebar.folder_paths)} folder(s), {len(indexer.files)} files listed, {len(indexer.definitions)} symbols indexed"
+        )
+
+    def _train_step(self):
+        """Teach the autocomplete brain a few files per tick so typing stays smooth."""
+        for _ in range(4):
+            if not self._train_queue:
+                self._train_timer.stop()
+                self.neural.save()
+                return
+            path = self._train_queue.pop()
+            try:
+                lang = self.neural.lang_for_file(path, "plain")
+                if lang != "plain" and os.path.getsize(path) <= 350_000:
+                    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                        self.neural.train_text(lang, f.read(), save=False)
+            except OSError:
+                pass
 
     def iter_all_containers(self):
         for g in self.tab_groups:
@@ -1930,8 +1995,8 @@ class LitePadApp(QMainWindow):
         for fp in folders:
             self.sidebar.add_folder(fp, emit_signal=False)
         if self.sidebar.folder_paths:
-            self.indexer.index_folders(self.sidebar.folder_paths, neural_brain=self.neural)
             self.neural.scan_workspace_frameworks(self.sidebar.folder_paths)
+            self._start_indexing(self.sidebar.folder_paths)
             self.project_search.set_folders(self.sidebar.folder_paths)
             if bool(data.get("sidebar_visible", True)):
                 self.sidebar.show()
@@ -1990,6 +2055,9 @@ class LitePadApp(QMainWindow):
 
     def closeEvent(self, event):
         self.save_session()
+        self._index_generation += 1
+        for w in list(self._index_workers):
+            w.wait(3000)
         super().closeEvent(event)
 
 
