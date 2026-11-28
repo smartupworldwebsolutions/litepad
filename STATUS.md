@@ -19,6 +19,7 @@ Last updated: 2026-11-28 (base b09ea1a plus the minimap-sync / storage / hover-p
 - Minimap: large-file guard, `clear_errors()`, empty-text clearing, no scan restarts on cursor/scroll in manual mode, zero-size/hidden painter guard (details: blueprint 06).
 
 ## Not done yet
+- Packaged app not yet launched/installed on a clean PC; WACK not yet passed (the workflow runs it).
 - `LICENSE` not added yet (waiting for the owner's licence decision: PyQt6/QScintilla are GPL v3 unless a Riverbank commercial licence is bought). Version constant (`__version__` = 1.0.0, shown in title bar, status bar and Help > About) and `README.md` exist. App icons: `icon.ico` multi-size 16-256 px, `icon.png` 256 px; check they are wired into the build.
 - MSIX packaging and Microsoft Store submission not done. PyInstaller `--onedir` builds are made on the owner's PC (outputs git-ignored); not verified by the AI.
 - Automated tests: 45 (linter, storage, headless Qt state/session/popup). Not covered: real-display behaviour, MSIX/Store paths.
@@ -52,6 +53,7 @@ Last updated: 2026-11-28 (base b09ea1a plus the minimap-sync / storage / hover-p
 4. MSIX package + WACK test + Partner Center submission.
 
 ## Changelog (newest first, one line each)
+- 2026-11-28: Owner ran `python tools\build_msix.py` on pain: SUCCESS (`installer_output\LitePad-1.0.0.0.msix`, 264 files; 2 harmless PRI249 warnings). Added GitHub workflow `.github/workflows/build-windows.yml` (tests, build, smoke test, WACK on a test-signed copy, fixed `latest` release); first run pending.
 - 2026-11-28: `tools/build_msix.py` (PyInstaller + manifest + makepri + makeappx), plain-name tile images added to `store/Assets` (57 files), `tests/test_msix_manifest.py` (51 tests). Not yet run on Windows.
 - 2026-11-28: Added `README.md`; STATUS corrected (version constant and About window already existed).
 - 2026-11-28: Store images generated: `tools/make_store_assets.py` -> `store/Assets/` (53 package images: all tiles, scales, target sizes, unplated variants, splash) and `store/listing/` (300 tile, box art 1080/2160, poster 720x1080/1440x2160, super hero 1920x1080). Still needed: real screenshots from the owner's PC.

@@ -1,0 +1,106 @@
+name: Build Windows packages
+
+# Run by hand: GitHub > Actions > "Build Windows packages" > Run workflow.
+# Produces: the unsigned Store .msix (upload this to Partner Center) and the WACK report.
+# A tag like v1.0.0 (git tag v1.0.0 && git push origin v1.0.0) also publishes a Release.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pytest
+
+      - name: Run tests
+        run: python -m pytest -q tests
+
+      - name: Build Store MSIX (unsigned)
+        run: python tools/build_msix.py
+
+      - name: Smoke test the packaged app (must stay running for 10 seconds)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\LitePad\LitePad.exe" -PassThru
+          Start-Sleep -Seconds 10
+          if ($p.HasExited) { throw "LitePad.exe exited early with code $($p.ExitCode)" }
+          Stop-Process -Id $p.Id -Force
+          Write-Host "Packaged app started and stayed running."
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LitePad-store-msix
+          path: installer_output/*.msix
+
+      # WACK needs a signed package: sign a COPY with a throw-away certificate (the Store gets the unsigned file)
+      - name: Sign a test copy
+        shell: pwsh
+        run: |
+          $publisher = ([xml](Get-Content msix_build\AppxManifest.xml)).Package.Identity.Publisher
+          $src = (Get-ChildItem installer_output\*.msix | Select-Object -First 1).FullName
+          Copy-Item $src test-signed.msix
+          $signtool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.0*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1).FullName
+          $cert = New-SelfSignedCertificate -Type Custom -Subject $publisher -KeyUsage DigitalSignature -FriendlyName "LitePad test" `
+                  -CertStoreLocation "Cert:\CurrentUser\My" -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3","2.5.29.19={text}")
+          Export-Certificate -Cert $cert -FilePath test.cer | Out-Null
+          Import-Certificate -FilePath test.cer -CertStoreLocation "Cert:\LocalMachine\TrustedPeople" | Out-Null
+          & $signtool sign /fd SHA256 /sha1 $cert.Thumbprint test-signed.msix
+          if ($LASTEXITCODE -ne 0) { throw "signtool failed" }
+
+      - name: Run Windows App Certification Kit
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $appcert = "${env:ProgramFiles(x86)}\Windows Kits\10\App Certification Kit\appcert.exe"
+          if (-not (Test-Path $appcert)) { throw "appcert.exe not found on this runner" }
+          & $appcert reset
+          & $appcert test -appxpackagepath "$PWD\test-signed.msix" -reportoutputpath "$PWD\wack-report.xml"
+          Write-Host "appcert exit code: $LASTEXITCODE"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: WACK-report
+          path: wack-report.xml
+          if-no-files-found: warn
+
+      - name: Stage release files
+        shell: pwsh
+        run: |
+          New-Item staging -ItemType Directory -Force | Out-Null
+          Copy-Item (Get-ChildItem installer_output\*.msix | Select-Object -First 1).FullName "staging\LitePad-Store.msix"
+          if (Test-Path wack-report.xml) { Copy-Item wack-report.xml staging\ }
+
+      - name: Create Release (version tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = Get-ChildItem staging\* | ForEach-Object { $_.FullName }
+          gh release create "${{ github.ref_name }}" --title "LitePad ${{ github.ref_name }}" --notes "Unsigned Store package (LitePad-Store.msix) and WACK report." @files
+
+      - name: Update fixed "latest" test release (manual runs)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --cleanup-tag --yes 2>$null
+          $files = Get-ChildItem staging\* | ForEach-Object { $_.FullName }
+          gh release create latest --prerelease --target ${{ github.sha }} --title "Latest test build" --notes "Automatic test build of main (commit ${{ github.sha }}). LitePad-Store.msix is UNSIGNED: it is for Partner Center, not for double-click install." @files
+          exit 0
