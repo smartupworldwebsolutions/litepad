@@ -16,6 +16,14 @@ class CodeMinimap(QWidget):
     RESIZE_MARGIN = 6
     MIN_WIDTH = 60
     MAX_WIDTH = 320
+    # Same limits as linter.py / neural_engine.py: above these the minimap skips
+    # the per-line indicator scan and rebuilds its picture less often.
+    LARGE_FILE_LINES = 10_000
+    LARGE_FILE_CHARS = 500_000
+    CACHE_DELAY_MS = 80
+    CACHE_DELAY_LARGE_MS = 400
+    MAX_DRAWN_LINES = 400
+    LARGE_SAMPLE_CHARS = 160
 
     def __init__(self, editor, parent=None):
         super().__init__(parent)
@@ -39,7 +47,7 @@ class CodeMinimap(QWidget):
 
         self._cache_timer = QTimer(self)
         self._cache_timer.setSingleShot(True)
-        self._cache_timer.setInterval(80)
+        self._cache_timer.setInterval(self.CACHE_DELAY_MS)
         self._cache_timer.timeout.connect(self._rebuild_cache)
 
         self._error_timer = QTimer(self)
@@ -60,26 +68,67 @@ class CodeMinimap(QWidget):
         if lines is None:
             self._manual_error_lines = None
             self._scan_error_lines()
-        else:
-            self._manual_error_lines = {max(0, int(ln) - 1) for ln in lines}
-            self._error_lines = set(self._manual_error_lines)
+            return
+        parsed = set()
+        for ln in lines:
+            try:
+                parsed.add(max(0, int(ln) - 1))
+            except (TypeError, ValueError):
+                continue
+        self._manual_error_lines = parsed
+        if parsed != self._error_lines:
+            self._error_lines = set(parsed)
             self.update()
 
+    def clear_errors(self):
+        """Drop every error tick right now (tab closed, empty text, pane change)."""
+        self._error_timer.stop()
+        if self._manual_error_lines is not None:
+            self._manual_error_lines = set()
+        self._error_lines = set()
+        self.update()
+
+    def _is_large_document(self):
+        try:
+            return (
+                self.editor.lines() >= self.LARGE_FILE_LINES
+                or self.editor.length() > self.LARGE_FILE_CHARS
+            )
+        except Exception:
+            return False
+
     def _on_editor_changed(self):
+        if self.editor.length() == 0:
+            self.clear_errors()
+        elif self._manual_error_lines is None:
+            self._error_timer.start()
         self._schedule_cache_rebuild()
-        self._error_timer.start()
 
     def _on_ui_updated(self):
-        self._error_timer.start()
+        # Cursor / scroll updates only need a repaint. The error scan is needed
+        # only when the host is NOT pushing lines through set_error_lines().
+        if self._manual_error_lines is None:
+            self._error_timer.start()
         self.update()
 
     def _schedule_cache_rebuild(self):
+        self._cache_timer.setInterval(
+            self.CACHE_DELAY_LARGE_MS if self._is_large_document() else self.CACHE_DELAY_MS
+        )
         self._cache_timer.start()
 
     def _scan_error_lines(self):
         if self._manual_error_lines is not None:
             self._error_lines = set(self._manual_error_lines)
             self.update()
+            return
+
+        if not self.isVisible():
+            return  # hidden tab: showEvent() rescans when it becomes visible
+        if self.editor.length() == 0 or self._is_large_document():
+            if self._error_lines:
+                self._error_lines = set()
+                self.update()
             return
 
         found = set()
@@ -190,9 +239,24 @@ class CodeMinimap(QWidget):
             p.setPen(QColor("#B8B8B0"))
             p.drawText(int(x), int(y_baseline), clipped[pos:])
 
-    def _rebuild_cache(self):
-        w = max(1, self.width())
-        h = max(1, self.height())
+    def _sample_line(self, ln, large):
+        if large:
+            # Minified files can be one multi-MB line: read only its first few chars.
+            try:
+                start = self.editor.SendScintilla(getattr(self.editor, "SCI_POSITIONFROMLINE", 2167), ln)
+                end = self.editor.SendScintilla(getattr(self.editor, "SCI_GETLINEENDPOSITION", 2136), ln)
+                return self.editor.text(start, min(end, start + self.LARGE_SAMPLE_CHARS))
+            except Exception:
+                pass
+        return self.editor.text(ln)
+
+    def _rebuild_cache(self, repaint=True):
+        w = self.width()
+        h = self.height()
+        if not self.isVisible() or w <= 1 or h <= 1:
+            self._cache_pixmap = None  # rebuilt by showEvent()/paintEvent() when shown
+            return
+        large = self._is_large_document()
         pm = QPixmap(w, h)
         pm.fill(QColor("#21221D"))
 
@@ -209,9 +273,10 @@ class CodeMinimap(QWidget):
         char_w = max(1.5, p.fontMetrics().horizontalAdvance("M"))
 
         stride = max(1, total_lines // max(1, content_h // max(2, line_step - 1)))
+        stride = max(stride, total_lines // self.MAX_DRAWN_LINES)
 
         for ln in range(0, total_lines, stride):
-            raw = self.editor.text(ln).rstrip("\r\n").replace("\t", "    ")
+            raw = self._sample_line(ln, large).rstrip("\r\n").replace("\t", "    ")
             if not raw.strip():
                 continue
             y = int((ln / total_lines) * content_h) + font_px
@@ -219,11 +284,18 @@ class CodeMinimap(QWidget):
 
         p.end()
         self._cache_pixmap = pm
-        self.update()
+        if repaint:
+            self.update()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._schedule_cache_rebuild()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._schedule_cache_rebuild()
+        if self._manual_error_lines is None:
+            self._error_timer.start()
 
     def enterEvent(self, event):
         self._hovered = True
@@ -327,8 +399,12 @@ class CodeMinimap(QWidget):
             event.accept()
 
     def paintEvent(self, event):
+        if self.width() <= 0 or self.height() <= 0:
+            return
         if self._cache_pixmap is None or self._cache_pixmap.size() != self.size():
-            self._rebuild_cache()
+            self._rebuild_cache(repaint=False)
+        if self._cache_pixmap is None:
+            return
 
         p = QPainter(self)
         p.drawPixmap(0, 0, self._cache_pixmap)

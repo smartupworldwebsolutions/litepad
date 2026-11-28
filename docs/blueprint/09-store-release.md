@@ -1,5 +1,5 @@
 # 09 — Microsoft Store release plan
-Last checked against code: 2026-11-27 (commit b5460df). This is a PLAN: nothing below is built yet except the `.gitignore` entries.
+Last checked against code: 2026-11-28 (commit 276bfb7). Blocker 1 is done in code; packaging steps below are still a plan (PyInstaller `--onedir` builds are made on the owner's PC; `build/ dist/ msix_build/ *.msix *.exe *.spec` are git-ignored, plus secret/signing patterns).
 
 ## Goal
 Publish LitePad on the Microsoft Store, publisher shown as "Smartupworld".
@@ -12,8 +12,9 @@ Public identifiers, not secrets. Use them in `AppxManifest.xml`. Re-check agains
 - Store ID: `9PNHCVLL0KKX` (Store link works only after the product is live)
 - App name "litepad" is already reserved in Partner Center (this closes the name-reservation item below).
 
-## Blocker 1 — where files are written (must fix first)
-Today these are written beside the program files: `settings.json`, `keybindings.json`, `session.json`, `litepad_brain.json`, and plugins are read from `Packages/`. In a Store (MSIX) install the program folder is read-only, so saves fail silently.
+## Blocker 1 — where files are written (DONE in code, needs clean-PC test)
+Status 2026-11-28: `litepad.py` and `neural_engine.py` define `DATA_DIR = %LOCALAPPDATA%\LitePad` (fallback: home folder), create it at import, and copy old settings/keybindings/session/brain files from beside the code once. Plugins are still read from the bundled `Packages/` only (no user plugin folder yet).
+Original problem (kept for reference): these are written beside the program files: `settings.json`, `keybindings.json`, `session.json`, `litepad_brain.json`, and plugins are read from `Packages/`. In a Store (MSIX) install the program folder is read-only, so saves fail silently.
 Fix: create one helper `user_data_dir()` returning `%LOCALAPPDATA%\LitePad\` (create if missing); use it in `litepad.py` (3 constants) and `neural_engine.py` (`BRAIN_FILE`); on first run copy defaults from the program folder; keep `Packages/` (bundled) plus a user `Packages/` in the data dir.
 
 ## Needed before packaging

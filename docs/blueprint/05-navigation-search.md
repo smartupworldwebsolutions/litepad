@@ -1,8 +1,12 @@
 # 05 — Navigation and search (`sidebar_widget.py`, `buffer_index.py`, `project_search.py`, `QuickPalette` in `litepad.py`)
-Last checked against code: 2026-11-27 (commit b5460df)
+Last checked against code: 2026-11-28 (commit 276bfb7)
 
 ## sidebar_widget.py — `SidebarWidget`
-Lazy-loading multi-root folder tree. Signals: `file_opened(str)`, `folders_changed(list)`. Items store data under `ROLE_PATH/ROLE_IS_DIR/ROLE_IS_ROOT/ROLE_LOADED`. `IconFactory` draws icons in code (no image files). `CompactRowDelegate` makes rows compact. Methods: `add_folder`, `remove_root_folder`, `folder_paths` property, `_populate_children` (loads on expand), `_show_context_menu`. Single click opens/expands, double click per `_on_clicked/_on_double_clicked`.
+Lazy-loading multi-root folder tree. Signals: `file_opened(str)`, `folders_changed(list)`. Items store data under `ROLE_PATH/ROLE_IS_DIR/ROLE_IS_ROOT/ROLE_LOADED`. `IconFactory` draws icons in code (no image files). `CompactRowDelegate` makes rows compact. Methods: `add_folder`, `remove_root_folder`, `folder_paths` property, `_populate_children` (loads on expand), `_show_context_menu`. Rows use one `QStandardItemModel`; each folder starts with an invisible placeholder row (`ROLE_IS_EMPTY_PLACEHOLDER`) so the expand arrow shows before the folder is read.
+
+**Click handling lives in `SidebarTreeView`** (subclass of `QTreeView`): a left press on a folder row emits `dir_toggled` (and accepts the event); a double-click on a file emits `file_activated`; placeholder rows are ignored. `SidebarWidget._toggle_dir_index` populates (first time only) and expands/collapses. `setExpandsOnDoubleClick(False)` so the view's own double-click toggle does not run on top of ours.
+
+**First-open animation (fixed in 276bfb7):** `setAnimated(True)` only animates `expand()` when the tree has no delayed relayout pending. Filling a folder for the first time changes the model and queues one, so the first open used to jump. `_toggle_dir_index` now calls `self.tree.doItemsLayout()` right before `expand()` when the folder was just loaded (`first_load`). Reopen/collapse need nothing extra.
 
 ## buffer_index.py — `ProjectIndexer`, `fuzzy_score`
 - `index_folders(folder_paths, neural_brain=None, max_files=12000)`: walks folders (skips `SKIP_DIRS` such as .git, node_modules, venv), builds `files` [(display_path, full_path)] and `definitions` {symbol: [(file, line)]}; trains the neural brain on the first 250 files, then saves it.
@@ -18,5 +22,8 @@ Find-in-files panel. `set_folders`, `activate(initial_query)`, `run_search`, sig
 Reusable popup list: `QuickPalette(title, placeholder, items, on_select, symbols_provider=None)`. Used for Goto Anything (Ctrl+P), Goto Symbol (Ctrl+R), Command Palette (Ctrl+Shift+P). `filter_items` uses `fuzzy_score`; `run_item` calls the callback.
 
 ## Rules / traps
+- Keep the `mousePressEvent` / `mouseDoubleClickEvent` overrides in `SidebarTreeView`, the `ROLE_IS_EMPTY_PLACEHOLDER` checks, and the `doItemsLayout()` call in `_toggle_dir_index`. The overrides are what fixed the old 2nd/3rd-click-miss bug; do not replace them with `clicked`/`doubleClicked` signal handling.
+- `ConfirmDeleteDialog` guards Delete (file or folder, permanent). Root folders only offer "Remove Folder from Project", never Delete/Rename.
+- Sidebar talks to the app only through `file_opened` and `folders_changed`; it knows nothing about tabs or error state.
 - Duplicate `SKIP_DIRS` in `buffer_index.py` and `project_search.py`: change both or unify.
 - F12 Goto Definition uses the word under the cursor and the regex index; no language server.

@@ -1,44 +1,51 @@
 # LitePad — Project Status
 
-Last updated: 2026-11-27 (initial status, written from a full read of the code at commit b5460df)
+Last updated: 2026-11-28 (code at commit 276bfb7 plus the minimap-guard commit that adds this file update)
 
-## What exists (working per code; not yet run by the AI — GUI runs only on owner's PC)
-- ~4,640 lines of Python, 17 files. PyQt6 + QScintilla editor.
+## What exists (working per code; GUI runs only on owner's PC. Minimap and sidebar logic were also tested headless on 2026-11-28)
+- ~7,200 lines of Python in 16 files. PyQt6 + QScintilla editor.
 - Multi-tab editor with split layouts (1 / 2 columns / 3 columns / 2x2 grid), sidebar file tree (multi-root folders), minimap, git gutter, project-wide search.
-- Monokai theme and syntax highlighting for 12 languages (plain, php, html, css, javascript, python, json, sql, xml, markdown, yaml, cpp).
+- Monokai theme and syntax highlighting for 12 languages.
 - "Neural" autocomplete engine (small statistical n-gram model + snippets + framework packs), trainable on folders.
-- Linter (Python, JSON, HTML/XML, PHP, bracket checks for JS/CSS/C-like) and formatter (JSON, HTML, PHP, CSS, braces languages, Python, SQL).
+- Linter (Python, JSON, HTML/XML, PHP, CSS, bracket checks for JS/C-like) and formatter.
 - Sublime-style tools: command palette, Goto Anything (Ctrl+P), Goto Symbol (Ctrl+R), Goto Definition (F12), multi-cursor select-next, line ops, comment toggle.
-- Built-in image editor tab (draw/shape/text/fill/crop/resize/rotate/flip, undo/redo, clipboard).
-- Customizable hotkeys + preferences dialog, session restore, plugin loader (`Packages/`).
+- Built-in image editor tab, customizable hotkeys + preferences dialog, session restore, plugin loader (`Packages/`).
+- User data (settings, keybindings, session, brain file) lives in `%LOCALAPPDATA%\LitePad`; old files beside the code are copied once.
+- Per-editor error state (key = `id(editor)`): cached errors, text-hash caching, large-file guards (500,000 chars / 10,000 lines), reset on tab close, pane merge, new/empty/image tab.
+- Sidebar: click-miss fix kept (mouse overrides in `SidebarTreeView`), first-open slide animation fixed with `doItemsLayout()`.
+- Minimap: large-file guard, `clear_errors()`, empty-text clearing, no scan restarts on cursor/scroll in manual mode, zero-size/hidden painter guard (details: blueprint 06).
 
 ## Not done yet
-- No app icon, no version number, no `LICENSE`, no README for users.
-- No Windows packaging (PyInstaller / MSIX) configured. `.gitignore` already expects `build/ dist/ msix_build/ installer_output/ *.spec *.msix`.
-- No tests of any kind.
-- Microsoft Store account / identity / listing not started.
+- No version number, no `LICENSE`, no user README (app icon files exist: `icon.ico/png/jpg`; check they are wired into the build).
+- MSIX packaging and Microsoft Store submission not done. PyInstaller `--onedir` builds are made on the owner's PC (outputs git-ignored); not verified by the AI.
+- No automated tests in the repo.
 
-## Open bugs / risks (found by reading code, NOT yet reproduced)
-1. **Store blocker:** settings, session, hotkeys, and brain files are written beside the code (`BASE_DIR`). Inside an installed Store app that folder is read-only, so settings/session/brain would silently fail to save. Fix: move to `%LOCALAPPDATA%\LitePad\`. (Details: blueprint 09.)
-2. Editor saves/opens files with fixed handling in `CodeEditor.load_file/save_file`; encoding (UTF-8 BOM, UTF-16, ANSI) and line-ending preservation not verified. Check before release (data-loss risk).
-3. `set_editor_layout` / tab-group code is the most complex area of `litepad.py`; closing tabs with unsaved changes in split layouts needs a manual test.
-4. Neural brain file is written during folder training; large folders capped (250 files for training, 12,000 for index) — behaviour on huge folders untested.
-5. `git_gutter` shells out to `git` with a 1.5 s timeout; if git is not installed the gutter is silently empty (fine, but document it).
+## Open bugs / risks (found by reading code or headless tests, NOT all reproduced on a real PC)
+1. Encoding (UTF-8 BOM, UTF-16, ANSI) and line-ending preservation in `CodeEditor.load_file/save_file` not verified (data-loss risk). Check before release.
+2. `set_editor_layout` / tab-group code is the most complex area of `litepad.py`; closing tabs with unsaved changes in split layouts needs a manual test.
+3. Neural brain training on huge folders (caps: 250 files training, 12,000 index) untested.
+4. `git_gutter` needs `git` installed (silently empty otherwise).
+5. Minimap ticks of an editor edited while NOT the active tab stay stale until that tab is analysed again (switching to it does so).
+6. `close_tab_in_group` removes the tab but does not call `deleteLater()` on the container (possible slow memory growth over many open/close cycles; low priority).
+7. Plugins load only from the bundled `Packages/`; Store build is read-only so users cannot add plugins yet.
 
 ## Store account status
-- 2026-11-27: Partner Center product "litepad" created (In draft). Identity values saved in `docs/blueprint/09-store-release.md`. Submission not started.
+- 2026-11-27: Partner Center product "litepad" created (In draft). Identity values in `docs/blueprint/09-store-release.md`. Submission not started.
 
 ## Decisions
-- 2026-11-27: Repo created at github.com/smartupworldwebsolutions/litepad, branch `main`. `session.json` untracked and ignored. `settings.json` stays tracked as default config.
+- 2026-11-27: Repo at github.com/smartupworldwebsolutions/litepad, branch `main`. `session.json` untracked and ignored. `settings.json` stays tracked as default config.
 - 2026-11-27: Target = Microsoft Store, publisher name "Smartupworld".
-- Stack stays Python/PyQt6 for now (fastest path). Revisit only if Store certification or size becomes a problem.
+- 2026-11-28: Large-file limit is 500,000 chars / 10,000 lines everywhere (linter, neural engine, minimap). Change all three together.
+- 2026-11-28: Keep `.gitignore` excluding `build/ dist/ msix_build/ installer_output/ *.exe *.msix *.spec`, user data files, and secret/signing patterns (`.env *.pfx *.p12 *.pem *.key secrets*`).
+- Stack stays Python/PyQt6 for now.
 
 ## Next steps (in order)
-1. Move all user-state files to `%LOCALAPPDATA%\LitePad\` (Store blocker #1) + migrate old files if present.
-2. Run the editor on the owner's PC; list real bugs found (owner reports, AI fixes).
-3. Add icon, version constant, About dialog, LICENSE, user README.
-4. Build a Windows exe with PyInstaller; test on a clean PC.
-5. Package as MSIX, register Microsoft Partner Center account, reserve the name, submit.
+1. Owner: pull, run the app, test (commands in the hand-over message): sidebar folder clicks, split panes, big file, empty tab.
+2. Version constant, About dialog, LICENSE, user README; confirm icon is used in the build.
+3. Clean-PC test of the `--onedir` build (check `%LOCALAPPDATA%\LitePad` is created and written).
+4. MSIX package + WACK test + Partner Center submission.
 
 ## Changelog (newest first, one line each)
-- 2026-11-27: Added AI guide, status file and blueprint (docs only, no code changes).
+- 2026-11-28: Minimap guards (large file, empty text, zero-size painter, `clear_errors()`), litepad.py uses `clear_errors()` on resets, `.gitignore` secret patterns, STATUS + blueprint 01/03/04/05/06/09/INDEX updated.
+- 2026-11-28 (commit 276bfb7): per-editor error state, text-hash caching, large-file guards, state resets on tab/pane changes, first-open sidebar layout flush.
+- 2026-11-27: Added AI guide, status file and blueprint (docs only).

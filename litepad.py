@@ -909,7 +909,7 @@ class LitePadApp(QMainWindow):
             self.neural.reset_editor_state(id(ed))
             ed.clear_error_highlights()
             if hasattr(container, "minimap"):
-                container.minimap.set_error_lines([])
+                container.minimap.clear_errors()
         elif isinstance(container, ImageEditorContainer):
             self.neural.reset_editor_state(id(container))
 
@@ -1511,7 +1511,7 @@ class LitePadApp(QMainWindow):
             self.neural.reset_editor_state(ed_key)
             ed.clear_error_highlights()
             if hasattr(c, "minimap"):
-                c.minimap.set_error_lines([])
+                c.minimap.clear_errors()
             self.fw_label.setText("")
             self.error_btn.setText("● 0")
             self.error_btn.setStyleSheet(

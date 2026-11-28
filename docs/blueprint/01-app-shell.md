@@ -5,7 +5,7 @@ Last checked against code: 2026-11-27 (commit b5460df)
 Main window (`QMainWindow`, 1320x820, title "LitePad"). Owns everything: neural brain, project indexer, settings, hotkeys, sidebar, tab groups, error panel, find bar, status bar, menus, session.
 
 ## Module-level constants (top of file)
-- `BASE_DIR` = folder of `litepad.py`. Files beside it: `settings.json` (SETTINGS_FILE), `keybindings.json` (KEYBINDINGS_FILE), `session.json` (SESSION_FILE), `Packages/` (PACKAGES_DIR).
+- `BASE_DIR` = folder of `litepad.py` (read-only program files, bundled `Packages/` = PACKAGES_DIR). `DATA_DIR` = `%LOCALAPPDATA%\LitePad` (created at import) holds `settings.json` (SETTINGS_FILE), `keybindings.json` (KEYBINDINGS_FILE), `session.json` (SESSION_FILE). Old copies beside the code are copied once to DATA_DIR if missing (legacy migration at import).
 - `DEFAULT_SETTINGS`: font_size 10, tab_width 4, use_spaces True, word_wrap False, show_line_numbers True, indent_guides True, show_minimap True.
 - `DEFAULT_HOTKEYS`: ~35 actions (new_file Ctrl+N ... layout_grid_4 Alt+Shift+5). Hotkey keys are action ids used by `_add_action` and the preferences dialog.
 - `FILE_FILTERS`: open-dialog filter string.
@@ -32,4 +32,5 @@ Entry: `if __name__ == "__main__"` creates `QApplication`, shows window.
 - Session only stores files that still exist on disk; unsaved new tabs are not restored.
 - Image tabs and text tabs have different containers: any code that touches "the current tab" must check `isinstance(container, ImageEditorContainer)`.
 - `closeEvent` saves session but does not currently warn about unsaved tabs (verify before release).
-- All state files are written beside the code -> must move before Store release (see 09).
+- State files now live in `%LOCALAPPDATA%\LitePad` (Store blocker 1 fixed in code; needs a test on a clean PC, see 09).
+- Error state per tab: always go through `_reset_container_error_state` when closing/moving/replacing a tab (see INDEX, error-state flow).

@@ -1,7 +1,7 @@
 # LitePad Blueprint — Index
 
 This index only points to the sections. Each section is complete on its own: read the FULL section for the area you will touch, then the real code.
-All sections last checked against code at commit b5460df on 2026-11-27.
+Sections 03, 04, 05, 06 and 09 last checked against code at commit 276bfb7 plus the minimap guard commit (2026-11-28). Sections 01, 02, 07, 08 were last checked at b5460df (2026-11-27) and still match, except the small notes added in 01.
 
 | # | Section | Files | Read when you touch |
 |---|---------|-------|---------------------|
@@ -14,6 +14,13 @@ All sections last checked against code at commit b5460df on 2026-11-27.
 | 07 | [Image editor](07-image-editor.md) | `image_editor.py` | image tabs |
 | 08 | [Plugins](08-plugins.md) | `plugin_loader.py`, `Packages/` | extending the app |
 | 09 | [Store release](09-store-release.md) | (plan; no code yet) | packaging, Store submission, file locations |
+
+## Error-state flow (cross-module; read before touching tabs, panes, linter or minimap)
+Per-editor error state is keyed by `id(editor)` (text tabs) or `id(container)` (image tabs) inside `NeuralCodeBrain.editor_states` (see 03).
+1. Typing -> `lint_timer` (250 ms) -> `LitePadApp.analyze_current_tab` -> `check_errors(..., editor_key=id(ed))` (04) -> `ed.highlight_errors` + `minimap.set_error_lines`.
+2. Reset points (all call `neural.reset_editor_state(key)`; text tabs also call `ed.clear_error_highlights()` and `minimap.clear_errors()`): `_reset_container_error_state` (tab close, pane merge in `set_editor_layout`, replacing an empty untitled tab), `new_tab` (fresh key), `analyze_current_tab` on empty text or non-text tab.
+3. `CodeMinimap` also clears itself when its editor text becomes empty, and skips its own scanning when the host pushes lines (manual mode). See 06.
+Rule: any new code that closes, moves or replaces a tab must go through `_reset_container_error_state`, or ticks / cached errors leak to the next tab that reuses the same `id()`.
 
 ## Module map (who imports whom)
 `litepad.py` imports everything else. No other module imports `litepad.py`.

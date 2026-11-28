@@ -1,5 +1,5 @@
-# 03 — Neural engine (`neural_engine.py`, 664 lines)
-Last checked against code: 2026-11-27 (commit b5460df)
+# 03 — Neural engine (`neural_engine.py`, ~900 lines)
+Last checked against code: 2026-11-28 (commit 276bfb7)
 
 ## What it is
 Not a deep-learning model. A small, fast, local statistical engine: per-language unigram/bigram/trigram counts + a tiny logistic scorer (`weights = [3.4, 2.2, 1.0, 2.8]`, `bias = -1.6`, `_sigmoid`). It ranks completion candidates. No internet, no GPU.
@@ -14,7 +14,7 @@ Not a deep-learning model. A small, fast, local statistical engine: per-language
 ## Class `NeuralCodeBrain(brain_path=BRAIN_FILE)`
 - State: `models` (per-language), `framework_models`, `workspace_frameworks`, `ext_to_lang` (extension -> language; ts/jsx/tsx -> javascript, java/cs/h -> cpp).
 - `load_or_init`: builds framework models in memory every start; loads `litepad_brain.json` if present, else trains on `SEED_CORPUS` and saves.
-- `save()`: writes `{weights, models}` JSON to `BRAIN_FILE` (**beside the code** -> must move for Store, see 09).
+- `save()`: writes `{weights, models}` JSON to `BRAIN_FILE` = `%LOCALAPPDATA%\LitePad\litepad_brain.json`. An old brain file beside the code is copied once if the new one is missing.
 - `train_text(lang, text, save=True)`, `train_folder(folder)`: learn from the user's own code.
 - `scan_workspace_frameworks(folders)`, `detect_active_frameworks(text, file_path)`.
 - `register_language(name, extensions, tokens, pairs=None)`, `register_snippet(lang, trigger, body)`: the plugin API (see 08).
@@ -22,6 +22,13 @@ Not a deep-learning model. A small, fast, local statistical engine: per-language
 - `expand_snippet(trigger, lang, text, file_path)`.
 - `predict_next(lang, context_tokens, prefix, doc_tokens, doc_text, file_path, limit=16)`: returns ranked completions; merges language model, stdlib, awakened framework vocab, and words from the current document.
 - `detect_anomalies(lang, text)`: cheap heuristics (e.g. `;;`, PHP `<?php ... ?>` missing `;`); feeds the linter (04).
+
+## Per-editor error state (added in 276bfb7)
+- `editor_states`: dict `editor_key -> state`. Key is `id(CodeEditor)` for text tabs and `id(ImageEditorContainer)` for image tabs. State fields: `lang, file_path, active_packages, cached_errors, text_hash, large_file, last_eval_ts`.
+- API: `get_editor_state(key)` (copy, default if missing), `reset_editor_state(key)` (alias `clear_editor_state`; `None` key clears the legacy global `active_error_packages`), `get_active_error_packages(key=None)`, `cache_editor_errors(key, errors, lang, file_path, text)`.
+- `detect_active_error_packages(...)` and `detect_anomalies(..., editor_key=...)` reuse the cached result when `text_hash` is unchanged (and, if `debounce_ms` is set, inside the debounce window). Empty text and large text store an empty result.
+- Large-file guard: `is_large_text(text)` is true above `MAX_SCAN_CHARS = 500_000` chars or `MAX_SCAN_LINES = 10_000` lines; large texts are not scanned (state marked `large_file`).
+- Trap: `id()` values are reused by Python after an object dies. The app resets the key on tab close, on pane merge, and when creating a new tab; keep all three.
 
 ## Rules / traps
 - `litepad_brain.json` can grow; it is git-ignored on purpose.

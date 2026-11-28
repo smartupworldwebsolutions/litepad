@@ -11,3 +11,11 @@ litepad_brain.json
 keybindings.json
 
 session.json
+
+# secrets and signing material - never commit
+.env
+*.pfx
+*.p12
+*.pem
+*.key
+secrets*
