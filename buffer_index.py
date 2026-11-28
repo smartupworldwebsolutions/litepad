@@ -1,7 +1,12 @@
 import os
 import re
 
-SKIP_DIRS = {".git", "node_modules", "__pycache__", "venv", ".venv", "dist", "build", ".idea", ".vscode"}
+SKIP_DIRS = {
+    ".git", "node_modules", "__pycache__", "venv", ".venv", "dist", "build", ".idea", ".vscode",
+    "uploads", "cache", "upgrade", "backups",  # WordPress media/cache folders: huge, no useful code
+}
+MAX_FILE_LIST = 12000      # entries kept for Ctrl+P
+MAX_SYMBOL_FILES = 40000   # code files scanned for definitions (keeps going after the file list is full)
 
 SYMBOL_PATTERNS = [
     re.compile(r"^\s*(?:public|private|protected|static|async|\s)*function\s+([A-Za-z_][A-Za-z0-9_]*)", re.M),
@@ -41,10 +46,11 @@ class ProjectIndexer:
         self.files = []
         self.definitions = {}  # symbol_name -> [(file_path, line_no), ...]
 
-    def index_folders(self, folder_paths, neural_brain=None, max_files=12000):
+    def index_folders(self, folder_paths, neural_brain=None, max_files=MAX_FILE_LIST, max_symbol_files=MAX_SYMBOL_FILES):
         self.files = []
         self.definitions = {}
         trained_files = 0
+        scanned = 0
         for folder_path in folder_paths:
             if not folder_path or not os.path.isdir(folder_path):
                 continue
@@ -54,12 +60,14 @@ class ProjectIndexer:
                 dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
                 for fn in filenames:
                     full = os.path.join(root, fn)
-                    rel = os.path.join(root_name, os.path.relpath(full, root_norm))
-                    self.files.append((rel, full))
-                    self._index_file_symbols(full, neural_brain if trained_files < 250 else None)
+                    if len(self.files) < max_files:
+                        rel = os.path.join(root_name, os.path.relpath(full, root_norm))
+                        self.files.append((rel, full))
+                    if scanned >= max_symbol_files:
+                        continue
+                    if self._index_file_symbols(full, neural_brain if trained_files < 250 else None):
+                        scanned += 1
                     trained_files += 1
-                    if len(self.files) >= max_files:
-                        return len(self.files)
         if neural_brain is not None and trained_files > 0:
             neural_brain.save()
         return len(self.files)
@@ -67,14 +75,14 @@ class ProjectIndexer:
     def _index_file_symbols(self, file_path, neural_brain=None):
         ext = os.path.splitext(file_path)[1].lower()
         if ext not in (".php", ".py", ".js", ".ts", ".jsx", ".tsx", ".html", ".css", ".cpp", ".c", ".h", ".java"):
-            return
+            return False
         try:
             if os.path.getsize(file_path) > 350_000:
-                return
+                return False
             with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
                 content = f.read()
         except OSError:
-            return
+            return False
 
         for sym, ln in self.extract_symbols(content):
             self.definitions.setdefault(sym, []).append((file_path, ln))
@@ -83,6 +91,7 @@ class ProjectIndexer:
             lang = neural_brain.lang_for_file(file_path, "plain")
             if lang != "plain":
                 neural_brain.train_text(lang, content, save=False)
+        return True
 
     def lookup_definition(self, symbol):
         return self.definitions.get(symbol, [])

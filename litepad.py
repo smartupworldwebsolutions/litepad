@@ -1284,7 +1284,9 @@ class LitePadApp(QMainWindow):
         count = self.indexer.index_folders(folders, neural_brain=self.neural)
         self.neural.scan_workspace_frameworks(folders)
         self.project_search.set_folders(folders)
-        self.status.showMessage(f"Workspace: {len(folders)} folder(s), {count} files & symbols indexed")
+        self.status.showMessage(
+            f"Workspace: {len(folders)} folder(s), {count} files listed, {len(self.indexer.definitions)} symbols indexed"
+        )
         self.save_session()
 
     def iter_all_containers(self):

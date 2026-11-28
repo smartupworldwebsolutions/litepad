@@ -30,7 +30,7 @@ Last updated: 2026-11-28 (base b09ea1a plus the minimap-sync / storage / hover-p
 4. `git_gutter` needs `git` installed (silently empty otherwise).
 5. FIXED 2026-11-28: minimap ticks of non-active panes/tabs now refresh (was: stale until tab switch).
 5b. Split layout and the pane of each file are NOT saved in the session (restart = one pane, all files in pane 1). Decide whether to persist.
-5c. Hover popup knows only sidebar folders; the index caps at 12,000 files / 350 KB per file, so a big WordPress tree (core + plugins) may miss functions like `have_posts` unless wp-includes is indexed before the cap. Not verified on the owner's tree.
+5c. FIX 2026-11-28 (owner reported no popup on `have_posts`): index no longer stops at 12,000 files (symbol scan limit 40,000 code files; `uploads`/`cache` skipped). Needs owner re-test on the WordPress tree. Indexing still runs on the UI thread (possible short freeze on huge trees).
 6. `close_tab_in_group` removes the tab but does not call `deleteLater()` on the container (possible slow memory growth over many open/close cycles; low priority).
 7. Plugins load only from the bundled `Packages/`; Store build is read-only so users cannot add plugins yet.
 
@@ -45,13 +45,14 @@ Last updated: 2026-11-28 (base b09ea1a plus the minimap-sync / storage / hover-p
 - Stack stays Python/PyQt6 for now.
 
 ## Next steps (in order)
-0. Owner: test hover popup on `have_posts()` with the WordPress folder in the sidebar; if no popup, tell me (likely the 12,000-file cap).
+0. Owner: pull, remove and re-add the WordPress folder (or restart), hover `have_posts()`; status bar shows the symbol count.
 1. Owner: pull, run the app, test (commands in the hand-over message): sidebar folder clicks, split panes, big file, empty tab.
 2. Version constant, About dialog, LICENSE, user README; confirm icon is used in the build.
 3. Clean-PC test of the `--onedir` build (check `%LOCALAPPDATA%\LitePad` is created and written).
 4. MSIX package + WACK test + Partner Center submission.
 
 ## Changelog (newest first, one line each)
+- 2026-11-28: Indexer keeps scanning definitions past the 12,000-file list cap, skips uploads/cache folders; status bar shows symbol count; 3 new tests (48 total).
 - 2026-11-28: Minimap/error sync for inactive panes (`_schedule_lint`/`_run_pending_lint`/`_lint_background`); fixed empty-pane-is-falsy bug in `new_tab`/`current_container`/`close_active_tab`; new `storage.py` (atomic writes, safe data folder); `restore_session` hardened; Sublime-style hover definitions popup; 26 new tests (45 total).
 - 2026-11-28: Rewrote `AI_GUIDE.md` (owner rules, start/finish routine, code map, traps) and added blueprint 10 (testing and workflow); added `tests/samples/page_missing_gt.php`.
 - 2026-11-28: Linter tag diagnostics: missing `>` reported on the opening line, mismatched closing tags also mark the unclosed opening tag(s), PHP-aware masking; wider HTML detection for PHP files; added `tests/` (pytest, 19 tests).
