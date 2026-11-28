@@ -37,6 +37,7 @@ Repo: `github.com/smartupworldwebsolutions/litepad`, branch `main` (GitHub is th
 | `neural_engine.py` | Local autocomplete + per-editor error state (`editor_states`) |
 | `linter.py` | Error checks per language, tag diagnostics for PHP/HTML |
 | `minimap.py` | Right-side minimap with error ticks |
+| `tools/build_msix.py` | Builds the Store `.msix` on the owner's PC (PyInstaller + manifest + makepri + makeappx; blueprint 09) |
 | `tools/make_store_assets.py` | Regenerates icon + all Microsoft Store images from `assets/icon-master-2048.png` (blueprint 09) |
 | `storage.py` | `user_data_dir()` and atomic JSON writes (use for every file in `DATA_DIR`) |
 | `sidebar_widget.py` | Lazy folder tree |

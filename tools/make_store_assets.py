@@ -72,6 +72,10 @@ for t in (16, 24, 32, 48, 256):
 save(square(44), PKG, "Square44x44Logo.png")
 save(square(150), PKG, "Square150x150Logo.png")
 save(square(50), PKG, "StoreLogo.png")
+save(square(71), PKG, "SmallTile.png")
+save(square(310), PKG, "LargeTile.png")
+save(canvas(310, 150, 0.8), PKG, "Wide310x150Logo.png")
+save(canvas(620, 300, 0.6), PKG, "SplashScreen.png")
 
 # Partner Center store listing (box art must have no transparency)
 flat = lambda im: im.convert("RGB")

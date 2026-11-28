@@ -48,10 +48,11 @@ Last updated: 2026-11-28 (base b09ea1a plus the minimap-sync / storage / hover-p
 0. Owner: pull, remove and re-add the WordPress folder (or restart), hover `have_posts()`; status bar shows the symbol count.
 1. Owner: pull, run the app, test (commands in the hand-over message): sidebar folder clicks, split panes, big file, empty tab.
 2. Owner: licence decision, then add `LICENSE`; confirm icon is used in the build. (Version, About and README done.) Owner: take 4-5 screenshots (1366x768 or larger) for the Store listing.
-3. Clean-PC test of the `--onedir` build (check `%LOCALAPPDATA%\LitePad` is created and written).
+3. Owner on pain: `python tools/build_msix.py`, then clean-PC test (check `%LOCALAPPDATA%\LitePad` is created and written).
 4. MSIX package + WACK test + Partner Center submission.
 
 ## Changelog (newest first, one line each)
+- 2026-11-28: `tools/build_msix.py` (PyInstaller + manifest + makepri + makeappx), plain-name tile images added to `store/Assets` (57 files), `tests/test_msix_manifest.py` (51 tests). Not yet run on Windows.
 - 2026-11-28: Added `README.md`; STATUS corrected (version constant and About window already existed).
 - 2026-11-28: Store images generated: `tools/make_store_assets.py` -> `store/Assets/` (53 package images: all tiles, scales, target sizes, unplated variants, splash) and `store/listing/` (300 tile, box art 1080/2160, poster 720x1080/1440x2160, super hero 1920x1080). Still needed: real screenshots from the owner's PC.
 - 2026-11-28: Icons slimmed: `icon.png` 3 MB -> 256 px (66 KB), `icon.ico` now 16-256 px multi-size, `icon.jpg` removed, 2048 px master kept at `assets/icon-master-2048.png` (Store logo source; never load it in the app). Old big files remain in git history.

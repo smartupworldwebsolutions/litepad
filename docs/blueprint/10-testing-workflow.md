@@ -6,7 +6,7 @@ Last checked against code: 2026-11-28 (base b09ea1a plus the minimap-sync / stor
 - `tests/test_linter_tags.py` (19 tests): PHP/HTML tag diagnostics (missing `>`, mismatches, valid templates), large-file guard, empty text, per-editor cached state, other languages unaffected.
 - `tests/samples/page_missing_gt.php`: manual check. Open it in LitePad: line 11 must show `Opening tag <main> is missing its closing '>'` and no "Mismatched closing tag </article>".
 - `tests/test_storage.py` (6): data folder, atomic writes, brain save. No Qt.
-- `tests/test_gui_state.py` (20): headless Qt (`QT_QPA_PLATFORM=offscreen`, skipped if PyQt6/QScintilla are missing): minimap sync of inactive panes/tabs, split-pane tab creation regression, corrupt `session.json` start-up, session round-trip, hover definition popup. `tests/test_buffer_index.py` (3): index caps and skipped folders. 48 tests in total.
+- `tests/test_gui_state.py` (20): headless Qt (`QT_QPA_PLATFORM=offscreen`, skipped if PyQt6/QScintilla are missing): minimap sync of inactive panes/tabs, split-pane tab creation regression, corrupt `session.json` start-up, session round-trip, hover definition popup. `tests/test_buffer_index.py` (3): index caps and skipped folders. `tests/test_msix_manifest.py` (3): Store manifest. 51 tests in total.
 - Traps for GUI tests: closing a MODIFIED tab opens a modal dialog and hangs the run (call `editor.setModified(False)` first); drive the lint timer with `app._run_pending_lint()` instead of waiting 250 ms; write a clean `session.json` before creating `LitePadApp` (temp `LOCALAPPDATA` from `conftest.py`).
 
 ## Commands
