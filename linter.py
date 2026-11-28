@@ -8,6 +8,8 @@ from html.parser import HTMLParser
 
 
 _PHP_BIN_CACHE = None
+MAX_LINT_CHARS = 500_000
+MAX_LINT_LINES = 10_000
 
 _CSS_KNOWN_PROPERTIES = {
     "accent-color", "align-content", "align-items", "align-self", "animation",
@@ -249,11 +251,9 @@ def _check_php_blocks_and_rules(php_text):
         if not code_part:
             continue
 
-        # Invalid PHP variable starting with digit
         if re.search(r"\$\d+[A-Za-z_]*", code_part):
             errors.append((line_no, "PHP: Variable names cannot start with a number"))
 
-        # Alternative syntax matching
         for open_kw, close_kw in block_pairs:
             if re.search(rf"\b{open_kw}\s*\(.*\)\s*:\s*$", code_part):
                 stacks[open_kw].append(line_no)
@@ -263,7 +263,6 @@ def _check_php_blocks_and_rules(php_text):
                 else:
                     errors.append((line_no, f"PHP: Unexpected '{close_kw};' without matching '{open_kw} (...):'"))
 
-        # Missing semicolon on obvious single-line PHP statements
         if re.match(r"^(?:echo|print|return|require|require_once|include|include_once|break|continue|throw|unset)\b", code_part):
             if not code_part.endswith((";", "{", "}", ":", ",", ".", "(", "[", "&&", "||", "?", "=>")):
                 next_line = lines[line_no].strip() if line_no < len(lines) else ""
@@ -423,13 +422,28 @@ def lint_c_like(text):
     return _check_brackets(text)
 
 
-def check_errors(text, lang, neural_brain=None, file_path=None):
+def _is_too_large_for_lint(text, neural_brain=None):
+    if neural_brain is not None and hasattr(neural_brain, "is_large_text"):
+        return bool(neural_brain.is_large_text(text))
+    return len(text) > MAX_LINT_CHARS or text.count("\n") >= MAX_LINT_LINES
+
+
+def check_errors(text, lang, neural_brain=None, file_path=None, editor_key=None):
     lang = (lang or "plain").lower()
     if not text or not text.strip():
+        if neural_brain is not None and editor_key is not None and hasattr(neural_brain, "cache_editor_errors"):
+            neural_brain.cache_editor_errors(editor_key, [], lang=lang, file_path=file_path, text="")
+        return []
+
+    if _is_too_large_for_lint(text, neural_brain=neural_brain):
+        if neural_brain is not None and editor_key is not None and hasattr(neural_brain, "cache_editor_errors"):
+            neural_brain.cache_editor_errors(editor_key, [], lang=lang, file_path=file_path, text=text)
         return []
 
     if neural_brain is not None and hasattr(neural_brain, "detect_active_error_packages"):
-        active_packages = neural_brain.detect_active_error_packages(text, lang, file_path=file_path)
+        active_packages = neural_brain.detect_active_error_packages(
+            text, lang, file_path=file_path, editor_key=editor_key
+        )
     else:
         active_packages = [lang] if lang != "plain" else []
 
@@ -467,7 +481,11 @@ def check_errors(text, lang, neural_brain=None, file_path=None):
         errors.extend(lint_c_like(text))
 
     if neural_brain is not None:
-        errors.extend(neural_brain.detect_anomalies(lang, text, active_packages=active_packages))
+        errors.extend(
+            neural_brain.detect_anomalies(
+                lang, text, active_packages=active_packages, file_path=file_path, editor_key=editor_key
+            )
+        )
 
     seen = set()
     unique = []
@@ -475,4 +493,8 @@ def check_errors(text, lang, neural_brain=None, file_path=None):
         if item not in seen:
             seen.add(item)
             unique.append(item)
+
+    if neural_brain is not None and editor_key is not None and hasattr(neural_brain, "cache_editor_errors"):
+        neural_brain.cache_editor_errors(editor_key, unique, lang=lang, file_path=file_path, text=text)
+
     return unique

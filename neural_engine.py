@@ -1,7 +1,9 @@
+import hashlib
 import json
 import math
 import os
 import re
+import time
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOCAL_APP_DATA = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
@@ -15,6 +17,10 @@ if not os.path.exists(BRAIN_FILE) and os.path.isfile(_LEGACY_BRAIN_FILE):
             _dst.write(_src.read())
     except OSError:
         pass
+
+MAX_SCAN_CHARS = 500_000
+MAX_SCAN_LINES = 10_000
+MAX_PREDICT_DOC_CHARS = 200_000
 
 SNIPPETS = {
     "php": {
@@ -386,6 +392,12 @@ def tokenize_code(text):
     return TOKEN_PATTERN.findall(text)
 
 
+def compute_text_hash(text):
+    if not text:
+        return ""
+    return hashlib.blake2b(text.encode("utf-8", errors="replace"), digest_size=12).hexdigest()
+
+
 class NeuralCodeBrain:
     """Pre-trained multi-language neural engine with sleeping framework & error packages."""
 
@@ -406,7 +418,61 @@ class NeuralCodeBrain:
         self.framework_models = {}
         self.workspace_frameworks = set()
         self.active_error_packages = []
+        self.editor_states = {}
         self.load_or_init()
+
+    def _default_editor_state(self):
+        return {
+            "lang": "plain",
+            "file_path": None,
+            "active_packages": [],
+            "cached_errors": [],
+            "text_hash": "",
+            "large_file": False,
+            "last_eval_ts": 0.0,
+        }
+
+    def get_editor_state(self, editor_key):
+        if editor_key is None:
+            return self._default_editor_state()
+        return dict(self.editor_states.get(editor_key) or self._default_editor_state())
+
+    def reset_editor_state(self, editor_key):
+        if editor_key is not None and editor_key in self.editor_states:
+            del self.editor_states[editor_key]
+        if editor_key is None:
+            self.active_error_packages = []
+
+    clear_editor_state = reset_editor_state
+
+    def get_active_error_packages(self, editor_key=None):
+        if editor_key is not None:
+            st = self.editor_states.get(editor_key)
+            return list(st.get("active_packages") or []) if st else []
+        return list(self.active_error_packages)
+
+    def cache_editor_errors(self, editor_key, errors, lang=None, file_path=None, text=None):
+        if editor_key is None:
+            return
+        st = dict(self.editor_states.get(editor_key) or self._default_editor_state())
+        if lang is not None:
+            st["lang"] = (lang or "plain").lower()
+        if file_path is not None or st.get("file_path") is not None:
+            st["file_path"] = file_path
+        if text is not None:
+            st["text_hash"] = compute_text_hash(text)
+        st["cached_errors"] = list(errors or [])
+        st["last_eval_ts"] = time.monotonic()
+        self.editor_states[editor_key] = st
+
+    def is_large_text(self, text):
+        if not text:
+            return False
+        if len(text) > MAX_SCAN_CHARS:
+            return True
+        if text.count("\n") >= MAX_SCAN_LINES:
+            return True
+        return False
 
     def _empty_lang_model(self):
         return {"unigrams": {}, "bigrams": {}, "trigrams": {}, "total_tokens": 0}
@@ -485,7 +551,7 @@ class NeuralCodeBrain:
     def detect_active_frameworks(self, text, file_path=None):
         active = set(self.workspace_frameworks)
         fp = (file_path or "").lower().replace("\\", "/")
-        sample = text[:3000]
+        sample = (text or "")[:3000]
 
         if any(k in fp for k in ("/wp-content/", "/themes/", "/plugins/", "functions.php", "wp-config.php")) or any(
             k in sample for k in ("wp_head", "get_header", "have_posts", "add_action", "add_filter", "WP_Query", "ABSPATH")
@@ -508,13 +574,66 @@ class NeuralCodeBrain:
 
         return active
 
-    def detect_active_error_packages(self, text, lang="plain", file_path=None):
-        packages = []
-        if not text or not text.strip():
-            self.active_error_packages = []
-            return packages
-
+    def detect_active_error_packages(self, text, lang="plain", file_path=None, editor_key=None, debounce_ms=0):
         lang = (lang or "plain").lower()
+        prev = self.get_editor_state(editor_key) if editor_key is not None else None
+        now_ms = time.monotonic() * 1000.0
+
+        if not text or not text.strip():
+            if editor_key is not None:
+                self.editor_states[editor_key] = {
+                    "lang": lang,
+                    "file_path": file_path,
+                    "active_packages": [],
+                    "cached_errors": [],
+                    "text_hash": "",
+                    "large_file": False,
+                    "last_eval_ts": now_ms,
+                }
+            else:
+                self.active_error_packages = []
+            return []
+
+        if self.is_large_text(text):
+            if editor_key is not None:
+                self.editor_states[editor_key] = {
+                    "lang": lang,
+                    "file_path": file_path,
+                    "active_packages": [],
+                    "cached_errors": [],
+                    "text_hash": compute_text_hash(text),
+                    "large_file": True,
+                    "last_eval_ts": now_ms,
+                }
+            else:
+                self.active_error_packages = []
+            return []
+
+        text_hash = compute_text_hash(text)
+        if (
+            prev is not None
+            and not prev.get("large_file")
+            and prev.get("text_hash") == text_hash
+            and prev.get("lang") == lang
+            and prev.get("file_path") == file_path
+        ):
+            pkgs = list(prev.get("active_packages") or [])
+            self.active_error_packages = pkgs
+            return pkgs
+
+        if (
+            debounce_ms > 0
+            and prev is not None
+            and prev.get("last_eval_ts", 0.0) > 0.0
+            and (now_ms - prev["last_eval_ts"]) < debounce_ms
+            and prev.get("lang") == lang
+            and prev.get("file_path") == file_path
+        ):
+            pkgs = list(prev.get("active_packages") or [])
+            self.active_error_packages = pkgs
+            return pkgs
+
+        packages = []
         ext = os.path.splitext(file_path)[1].lower() if file_path else ""
 
         has_php_tags = bool(re.search(r"<\?(?:php|=|\s)", text))
@@ -557,7 +676,19 @@ class NeuralCodeBrain:
             if p not in seen:
                 seen.add(p)
                 ordered.append(p)
+
         self.active_error_packages = ordered
+        if editor_key is not None:
+            cached_errs = list(prev.get("cached_errors") or []) if (prev and prev.get("text_hash") == text_hash) else []
+            self.editor_states[editor_key] = {
+                "lang": lang,
+                "file_path": file_path,
+                "active_packages": list(ordered),
+                "cached_errors": cached_errs,
+                "text_hash": text_hash,
+                "large_file": False,
+                "last_eval_ts": now_ms,
+            }
         return ordered
 
     def register_language(self, name, extensions, tokens, pairs=None):
@@ -643,7 +774,8 @@ class NeuralCodeBrain:
     def predict_next(self, lang, context_tokens, prefix="", doc_tokens=None, doc_text="", file_path=None, limit=16):
         resolved_lang = self.lang_for_file(file_path, lang)
         m = self.models.get(resolved_lang, self._empty_lang_model())
-        active_fws = self.detect_active_frameworks(doc_text, file_path)
+        bounded_doc = (doc_text or "")[:MAX_PREDICT_DOC_CHARS]
+        active_fws = self.detect_active_frameworks(bounded_doc, file_path)
 
         vocab = set(m["unigrams"].keys())
         vocab.update(STDLIB_COMPLETIONS.get(resolved_lang, []))
@@ -702,10 +834,53 @@ class NeuralCodeBrain:
         scored.sort(key=lambda x: (-x[0], len(x[1])))
         return [c for _, c in scored[:limit]]
 
-    def detect_anomalies(self, lang, text, active_packages=None):
-        packages = active_packages if active_packages is not None else self.detect_active_error_packages(text, lang)
-        if not packages:
+    def detect_anomalies(self, lang, text, active_packages=None, file_path=None, editor_key=None, debounce_ms=0):
+        lang_norm = (lang or "plain").lower()
+        if not text or not text.strip():
+            if editor_key is not None:
+                self.cache_editor_errors(editor_key, [], lang=lang_norm, file_path=file_path, text="")
             return []
+
+        if self.is_large_text(text):
+            if editor_key is not None:
+                self.cache_editor_errors(editor_key, [], lang=lang_norm, file_path=file_path, text=text)
+            return []
+
+        prev = self.get_editor_state(editor_key) if editor_key is not None else None
+        text_hash = compute_text_hash(text)
+        now_ms = time.monotonic() * 1000.0
+
+        if (
+            active_packages is None
+            and prev is not None
+            and not prev.get("large_file")
+            and prev.get("text_hash") == text_hash
+            and prev.get("lang") == lang_norm
+            and prev.get("file_path") == file_path
+        ):
+            return list(prev.get("cached_errors") or [])
+
+        if (
+            active_packages is None
+            and debounce_ms > 0
+            and prev is not None
+            and prev.get("last_eval_ts", 0.0) > 0.0
+            and (now_ms - prev["last_eval_ts"]) < debounce_ms
+            and prev.get("lang") == lang_norm
+            and prev.get("file_path") == file_path
+        ):
+            return list(prev.get("cached_errors") or [])
+
+        packages = (
+            active_packages
+            if active_packages is not None
+            else self.detect_active_error_packages(text, lang_norm, file_path=file_path, editor_key=editor_key)
+        )
+        if not packages:
+            if editor_key is not None:
+                self.cache_editor_errors(editor_key, [], lang=lang_norm, file_path=file_path, text=text)
+            return []
+
         anomalies = []
         for line_no, line in enumerate(text.splitlines(), 1):
             s = line.strip()
@@ -719,4 +894,7 @@ class NeuralCodeBrain:
                 if inner and not inner.startswith(("#", "//", "/*")):
                     if not inner.endswith((";", "{", "}", ":")):
                         anomalies.append((line_no, "Neural Anomaly: inline PHP statement likely missing ';' before '?>'"))
+
+        if editor_key is not None:
+            self.cache_editor_errors(editor_key, anomalies, lang=lang_norm, file_path=file_path, text=text)
         return anomalies

@@ -277,7 +277,6 @@ class SidebarWidget(QWidget):
 
         self.tree.dir_toggled.connect(self._toggle_dir_index)
         self.tree.file_activated.connect(self._open_file_index)
-        self.tree.clicked.connect(self._on_clicked)
         self.tree.doubleClicked.connect(self._on_double_clicked)
         self.tree.customContextMenuRequested.connect(self._show_context_menu)
         layout.addWidget(self.tree, 1)
@@ -372,10 +371,16 @@ class SidebarWidget(QWidget):
         item = self.model.itemFromIndex(index)
         if not item or not item.data(ROLE_IS_DIR) or item.data(ROLE_IS_EMPTY_PLACEHOLDER):
             return
+        first_load = not item.data(ROLE_LOADED)
         self._populate_children(item)
         if self.tree.isExpanded(index):
             self.tree.collapse(index)
         else:
+            if first_load:
+                # Filling the folder queued a delayed relayout. While one is
+                # pending, QTreeView.expand() skips its slide animation.
+                # Flush the layout now so the first open animates too.
+                self.tree.doItemsLayout()
             self.tree.expand(index)
 
     def _open_file_index(self, index):
@@ -387,15 +392,6 @@ class SidebarWidget(QWidget):
         path = item.data(ROLE_PATH)
         if path and os.path.isfile(path):
             self.file_opened.emit(path)
-
-    def _on_clicked(self, index):
-        if not index.isValid():
-            return
-        item = self.model.itemFromIndex(index)
-        if not item or item.data(ROLE_IS_EMPTY_PLACEHOLDER):
-            return
-        if item.data(ROLE_IS_DIR):
-            self._toggle_dir_index(index)
 
     def _on_double_clicked(self, index):
         if not index.isValid():

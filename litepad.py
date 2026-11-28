@@ -903,6 +903,16 @@ class LitePadApp(QMainWindow):
         self.tab_groups.append(tw)
         return tw
 
+    def _reset_container_error_state(self, container):
+        if isinstance(container, EditorTabContainer):
+            ed = container.editor
+            self.neural.reset_editor_state(id(ed))
+            ed.clear_error_highlights()
+            if hasattr(container, "minimap"):
+                container.minimap.set_error_lines([])
+        elif isinstance(container, ImageEditorContainer):
+            self.neural.reset_editor_state(id(container))
+
     def _set_active_group(self, group):
         if group in self.tab_groups:
             self.active_group = group
@@ -1039,6 +1049,7 @@ class LitePadApp(QMainWindow):
                 w = extra.widget(0)
                 lbl = extra.tabText(0)
                 extra.removeTab(0)
+                self._reset_container_error_state(w)
                 self.tab_groups[0].addTab(w, lbl)
             extra.deleteLater()
 
@@ -1068,6 +1079,7 @@ class LitePadApp(QMainWindow):
 
         self.active_group = self.tab_groups[0]
         self.status.showMessage(f"Layout: {mode.replace('_', ' ').title()}")
+        self.analyze_current_tab()
 
     def _add_action(self, menu, key, label, handler, checkable=False):
         act = QAction(label, self)
@@ -1213,18 +1225,22 @@ class LitePadApp(QMainWindow):
                 old_w = target_group.widget(empty_untitled_idx)
                 target_group.removeTab(empty_untitled_idx)
                 if old_w:
+                    self._reset_container_error_state(old_w)
                     old_w.deleteLater()
             self.active_group = target_group
+            self.neural.reset_editor_state(id(container))
             container.modificationChanged.connect(lambda mod, c=container: self.on_mod_changed(c, mod))
             self.update_title()
             self.update_editor_status_badges()
             self.lang_btn.setText("IMAGE")
             self.fw_label.setText("")
             self.error_btn.setVisible(False)
+            self.problems_list.hide()
             return None
 
         container = EditorTabContainer(self.neural, file_path, show_minimap=self.minimap_enabled)
         ed = container.editor
+        self.neural.reset_editor_state(id(ed))
         self.apply_editor_settings(ed)
         title = os.path.basename(file_path) if file_path else "untitled"
         idx = target_group.addTab(container, title)
@@ -1233,6 +1249,7 @@ class LitePadApp(QMainWindow):
             old_w = target_group.widget(empty_untitled_idx)
             target_group.removeTab(empty_untitled_idx)
             if old_w:
+                self._reset_container_error_state(old_w)
                 old_w.deleteLater()
         self.active_group = target_group
 
@@ -1365,6 +1382,7 @@ class LitePadApp(QMainWindow):
                 self.active_group = g
                 self.update_title()
                 self.update_editor_status_badges()
+                self.analyze_current_tab()
                 return container.editor if isinstance(container, EditorTabContainer) else None
         try:
             return self.new_tab(path)
@@ -1417,6 +1435,7 @@ class LitePadApp(QMainWindow):
                         if k in self.hotkeys:
                             act.setShortcut(QKeySequence(self.hotkeys[k]))
                 self.update_editor_status_badges()
+                self.analyze_current_tab()
                 self.status.showMessage(f"Saved: {ed.file_path}")
                 return True
             return False
@@ -1475,26 +1494,50 @@ class LitePadApp(QMainWindow):
     def analyze_current_tab(self):
         c = self.current_container()
         if not isinstance(c, EditorTabContainer):
+            self._reset_container_error_state(c)
             self.error_btn.setVisible(False)
             self.problems_list.hide()
             return
 
         self.error_btn.setVisible(True)
         ed = c.editor
+        ed_key = id(ed)
         lang = ed.auto_detect_and_style()
         self.lang_btn.setText(lang.upper())
         self.update_editor_status_badges()
 
-        fws = sorted(self.neural.detect_active_frameworks(ed.text(), ed.file_path))
+        text = ed.text()
+        if not text or not text.strip():
+            self.neural.reset_editor_state(ed_key)
+            ed.clear_error_highlights()
+            if hasattr(c, "minimap"):
+                c.minimap.set_error_lines([])
+            self.fw_label.setText("")
+            self.error_btn.setText("● 0")
+            self.error_btn.setStyleSheet(
+                "background: transparent; color: #8F908A; font-size: 11px; padding: 2px 8px;"
+            )
+            self.error_btn.setToolTip("No errors — Empty editor\nClick to toggle Error Panel")
+            self.problems_list.clear()
+            self.problems_list.hide()
+            return
+
+        fws = sorted(self.neural.detect_active_frameworks(text[:3000], ed.file_path))
         self.fw_label.setText(f"[{', '.join(fw.title() for fw in fws)}]" if fws else "")
 
-        errors = check_errors(ed.text(), lang, neural_brain=self.neural, file_path=ed.file_path)
+        errors = check_errors(
+            text,
+            lang,
+            neural_brain=self.neural,
+            file_path=ed.file_path,
+            editor_key=ed_key,
+        )
         ed.highlight_errors(errors)
 
         if hasattr(c, "minimap"):
             c.minimap.set_error_lines([ln for ln, _ in errors])
 
-        pkgs = getattr(self.neural, "active_error_packages", [])
+        pkgs = self.neural.get_active_error_packages(ed_key)
         pkg_note = f"Active checkers: {', '.join(p.upper() for p in pkgs)}" if pkgs else "No active error checkers"
 
         if errors:
@@ -1709,10 +1752,12 @@ class LitePadApp(QMainWindow):
                 return
         if ed and ed.file_path:
             self.closed_files_history.append(ed.file_path)
+        self._reset_container_error_state(container)
         group.removeTab(index)
         if group.count() == 0:
             self.new_tab(group=group)
         self.update_editor_status_badges()
+        self.analyze_current_tab()
 
     def save_session(self):
         open_files = []
