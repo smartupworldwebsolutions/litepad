@@ -664,7 +664,7 @@ class NeuralCodeBrain:
 
         if lang in ("html", "xml") or ext in (".html", ".htm", ".xml"):
             packages.append("html")
-        elif has_php_tags and re.search(r"<(?:!DOCTYPE|html|head|body|div|section|header|footer|main|nav|form|table|ul|ol|p|a|span|h[1-6])\b", text, re.I):
+        elif has_php_tags and re.search(r"<(?:!DOCTYPE|html|head|body|div|section|article|aside|header|footer|main|nav|form|table|thead|tbody|tr|td|th|ul|ol|li|label|button|select|textarea|figure|blockquote|p|a|span|h[1-6])\b", text, re.I):
             packages.append("html")
 
         if lang == "cpp" or ext in (".c", ".cpp", ".h", ".hpp", ".java", ".cs"):

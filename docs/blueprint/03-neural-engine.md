@@ -28,6 +28,7 @@ Not a deep-learning model. A small, fast, local statistical engine: per-language
 - API: `get_editor_state(key)` (copy, default if missing), `reset_editor_state(key)` (alias `clear_editor_state`; `None` key clears the legacy global `active_error_packages`), `get_active_error_packages(key=None)`, `cache_editor_errors(key, errors, lang, file_path, text)`.
 - `detect_active_error_packages(...)` and `detect_anomalies(..., editor_key=...)` reuse the cached result when `text_hash` is unchanged (and, if `debounce_ms` is set, inside the debounce window). Empty text and large text store an empty result.
 - Large-file guard: `is_large_text(text)` is true above `MAX_SCAN_CHARS = 500_000` chars or `MAX_SCAN_LINES = 10_000` lines; large texts are not scanned (state marked `large_file`).
+- HTML checking for `.php`/mixed files is switched on in `detect_active_error_packages` when the text contains one of a fixed list of block/table/form tags (`html, head, body, div, section, article, aside, header, footer, main, nav, form, table, thead, tbody, tr, td, th, ul, ol, li, label, button, select, textarea, figure, blockquote, p, a, span, h1-h6, !DOCTYPE`). A PHP file with only other tags gets no tag diagnostics: extend the list in that regex if needed.
 - Trap: `id()` values are reused by Python after an object dies. The app resets the key on tab close, on pane merge, and when creating a new tab; keep all three.
 
 ## Rules / traps

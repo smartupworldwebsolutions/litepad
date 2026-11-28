@@ -142,14 +142,142 @@ class _HTMLChecker(HTMLParser):
         t = tag.lower()
         if t in self.VOID_TAGS:
             return
+        line = self.getpos()[0]
         if not self.stack:
-            self.errors.append((self.getpos()[0], f"Unexpected closing tag </{t}>"))
+            self.errors.append((line, f"Unexpected closing tag </{t}>"))
             return
-        last_tag, _ = self.stack[-1]
-        if last_tag == t:
+        top, top_line = self.stack[-1]
+        if top == t:
             self.stack.pop()
+            return
+
+        # Mismatch: report it where it is found AND on the opening line(s),
+        # because the real mistake is usually the earlier unclosed tag.
+        self.errors.append(
+            (line, f"Mismatched closing tag </{t}>, expected </{top}> (<{top}> opened on line {top_line})")
+        )
+        match_idx = None
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i][0] == t:
+                match_idx = i
+                break
+        if match_idx is None:
+            self.errors.append(
+                (top_line, f"Unclosed or mismatched <{top}>: </{t}> on line {line} found instead of </{top}>")
+            )
+            return
+        for skipped, skipped_line in self.stack[match_idx + 1:]:
+            self.errors.append(
+                (skipped_line, f"Unclosed tag <{skipped}>: </{t}> on line {line} closes an outer tag first")
+            )
+        del self.stack[match_idx:]
+
+
+_PHP_BLOCK_RE = re.compile(r"<\?(?:php|=).*?(?:\?>|$)", re.S)
+_MARKUP_TOKEN_RE = re.compile(r"<!--|<![A-Za-z\[]|<([A-Za-z][A-Za-z0-9:_-]*)")
+_TAG_BODY_TOKEN_RE = re.compile(r"""("[^"]*"|'[^']*')|(>)|(<)|(\x01)|([^"'<>\x01]+|["'])""")
+_PHP_MARK = "\x01"
+_RAW_TEXT_TAGS = ("script", "style")
+
+
+def _mask_php_blocks(text):
+    """Like _strip_php_blocks_preserve_lines, but keeps a marker (\\x01) where each PHP block starts."""
+    def replacer(match):
+        block = match.group(0)
+        return _PHP_MARK + "".join("\n" if ch == "\n" else " " for ch in block[1:])
+    return _PHP_BLOCK_RE.sub(replacer, text)
+
+
+def _find_unterminated_tags(masked):
+    """Find opening tags whose '>' is missing.
+
+    Returns (problems, cut_points). problems = [(open_line, tag, next_line)];
+    cut_points = string indexes where a '>' should be inserted to repair the tag
+    without changing any line number.
+    """
+    problems = []
+    cuts = []
+    n = len(masked)
+    pos = 0
+    line_at = 1
+    line_pos = 0
+
+    def line_of(index):
+        nonlocal line_at, line_pos
+        if index >= line_pos:
+            line_at += masked.count("\n", line_pos, index)
+            line_pos = index
         else:
-            self.errors.append((self.getpos()[0], f"Mismatched closing tag </{t}>, expected </{last_tag}>"))
+            return masked.count("\n", 0, index) + 1
+        return line_at
+
+    def is_new_markup(index):
+        return index < n and masked[index] == "<" and index + 1 < n and (
+            masked[index + 1].isalpha() or masked[index + 1] in "/!?"
+        )
+
+    while pos < n:
+        m = _MARKUP_TOKEN_RE.search(masked, pos)
+        if not m:
+            break
+        if m.group(0) == "<!--":
+            end = masked.find("-->", m.end())
+            pos = n if end == -1 else end + 3
+            continue
+        if m.group(1) is None:  # <!DOCTYPE ...> or <![CDATA[ ...
+            end = masked.find(">", m.end())
+            pos = n if end == -1 else end + 1
+            continue
+
+        tag = m.group(1).lower()
+        open_line = line_of(m.start())
+        k = m.end()
+        prev_sig = ""
+        closed = False
+        while k < n:
+            tm = _TAG_BODY_TOKEN_RE.match(masked, k)
+            if not tm:
+                k += 1
+                continue
+            if tm.group(2):  # '>'
+                closed = True
+                k = tm.end()
+                break
+            broken_at = None
+            if tm.group(3):  # '<'
+                if is_new_markup(k):
+                    broken_at = k
+            elif tm.group(4):  # start of a PHP block
+                q = k + 1
+                while q < n and masked[q] in " \t\r\n":
+                    q += 1
+                if q >= n or is_new_markup(q):
+                    broken_at = k
+            if broken_at is not None:
+                cut = broken_at
+                while cut > m.end() and masked[cut - 1] in " \t\r\n":
+                    cut -= 1
+                problems.append((open_line, tag, line_of(broken_at)))
+                cuts.append(cut)
+                k = broken_at + 1 if tm.group(4) else broken_at
+                closed = None
+                break
+            k = tm.end()
+        if closed is True:
+            pos = k
+            if tag in _RAW_TEXT_TAGS and masked[k - 2:k] != "/>":
+                end = re.compile(r"</" + tag + r"\b", re.I).search(masked, k)
+                pos = n if end is None else end.start()
+        elif closed is None:
+            pos = k
+        else:  # ran off the end of the text inside a tag
+            problems.append((open_line, tag, None))
+            cut = n
+            while cut > m.end() and masked[cut - 1] in " \t\r\n":
+                cut -= 1
+            cuts.append(cut)
+            pos = n
+    return problems, cuts
 
 
 def _strip_php_blocks_preserve_lines(text):
@@ -394,9 +522,17 @@ def lint_json(text):
 
 def lint_markup(text):
     errors = []
-    cleaned = _strip_php_blocks_preserve_lines(text)
-    parser = _HTMLChecker()
+    masked = _mask_php_blocks(text)
     try:
+        problems, cuts = _find_unterminated_tags(masked)
+        for open_line, tag, next_line in problems:
+            where = "end of file" if next_line is None else f"line {next_line}"
+            errors.append((open_line, f"Opening tag <{tag}> is missing its closing '>' (next tag or PHP block starts at {where})"))
+        repaired = masked
+        for cut in sorted(cuts, reverse=True):
+            repaired = repaired[:cut] + ">" + repaired[cut:]
+        cleaned = repaired.replace(_PHP_MARK, " ")
+        parser = _HTMLChecker()
         parser.feed(cleaned)
         errors.extend(parser.errors)
         for tag, line_no in parser.stack:

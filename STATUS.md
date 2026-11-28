@@ -1,6 +1,6 @@
 # LitePad — Project Status
 
-Last updated: 2026-11-28 (code at commit 276bfb7 plus the minimap-guard commit that adds this file update)
+Last updated: 2026-11-28 (code at commit 56c3cc5 plus the tag-diagnostics commit)
 
 ## What exists (working per code; GUI runs only on owner's PC. Minimap and sidebar logic were also tested headless on 2026-11-28)
 - ~7,200 lines of Python in 16 files. PyQt6 + QScintilla editor.
@@ -13,12 +13,13 @@ Last updated: 2026-11-28 (code at commit 276bfb7 plus the minimap-guard commit t
 - User data (settings, keybindings, session, brain file) lives in `%LOCALAPPDATA%\LitePad`; old files beside the code are copied once.
 - Per-editor error state (key = `id(editor)`): cached errors, text-hash caching, large-file guards (500,000 chars / 10,000 lines), reset on tab close, pane merge, new/empty/image tab.
 - Sidebar: click-miss fix kept (mouse overrides in `SidebarTreeView`), first-open slide animation fixed with `doItemsLayout()`.
+- Linter: missing-`>` and unclosed-tag diagnostics point at the opening line (blueprint 04).
 - Minimap: large-file guard, `clear_errors()`, empty-text clearing, no scan restarts on cursor/scroll in manual mode, zero-size/hidden painter guard (details: blueprint 06).
 
 ## Not done yet
 - No version number, no `LICENSE`, no user README (app icon files exist: `icon.ico/png/jpg`; check they are wired into the build).
 - MSIX packaging and Microsoft Store submission not done. PyInstaller `--onedir` builds are made on the owner's PC (outputs git-ignored); not verified by the AI.
-- No automated tests in the repo.
+- Automated tests exist only for the linter/neural error state (`tests/`, run `python -m pytest -q tests`); nothing for the GUI.
 
 ## Open bugs / risks (found by reading code or headless tests, NOT all reproduced on a real PC)
 1. Encoding (UTF-8 BOM, UTF-16, ANSI) and line-ending preservation in `CodeEditor.load_file/save_file` not verified (data-loss risk). Check before release.
@@ -46,6 +47,7 @@ Last updated: 2026-11-28 (code at commit 276bfb7 plus the minimap-guard commit t
 4. MSIX package + WACK test + Partner Center submission.
 
 ## Changelog (newest first, one line each)
+- 2026-11-28: Linter tag diagnostics: missing `>` reported on the opening line, mismatched closing tags also mark the unclosed opening tag(s), PHP-aware masking; wider HTML detection for PHP files; added `tests/` (pytest, 19 tests).
 - 2026-11-28: Minimap guards (large file, empty text, zero-size painter, `clear_errors()`), litepad.py uses `clear_errors()` on resets, `.gitignore` secret patterns, STATUS + blueprint 01/03/04/05/06/09/INDEX updated.
 - 2026-11-28 (commit 276bfb7): per-editor error state, text-hash caching, large-file guards, state resets on tab/pane changes, first-open sidebar layout flush.
 - 2026-11-27: Added AI guide, status file and blueprint (docs only).
