@@ -85,6 +85,7 @@ def run_pyinstaller():
     cmd = [
         sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--noconsole",
         "--name", "LitePad", "--icon", os.path.join(ROOT, "icon.ico"),
+        "--manifest", os.path.join(ROOT, "tools", "litepad.manifest"),  # PerMonitorV2 DPI awareness (WACK)
         "--add-data", f"{os.path.join(ROOT, 'Packages')}{os.pathsep}Packages",
         "--add-data", f"{os.path.join(ROOT, 'icon.ico')}{os.pathsep}.",
         "--add-data", f"{os.path.join(ROOT, 'icon.png')}{os.pathsep}.",
