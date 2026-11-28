@@ -19,7 +19,7 @@ Last updated: 2026-11-28 (base b09ea1a plus the minimap-sync / storage / hover-p
 - Minimap: large-file guard, `clear_errors()`, empty-text clearing, no scan restarts on cursor/scroll in manual mode, zero-size/hidden painter guard (details: blueprint 06).
 
 ## Not done yet
-- No version number, no `LICENSE`, no user README (app icon files: `icon.ico` multi-size 16-256 px, `icon.png` 256 px; check they are wired into the build).
+- `LICENSE` not added yet (waiting for the owner's licence decision: PyQt6/QScintilla are GPL v3 unless a Riverbank commercial licence is bought). Version constant (`__version__` = 1.0.0, shown in title bar, status bar and Help > About) and `README.md` exist. App icons: `icon.ico` multi-size 16-256 px, `icon.png` 256 px; check they are wired into the build.
 - MSIX packaging and Microsoft Store submission not done. PyInstaller `--onedir` builds are made on the owner's PC (outputs git-ignored); not verified by the AI.
 - Automated tests: 45 (linter, storage, headless Qt state/session/popup). Not covered: real-display behaviour, MSIX/Store paths.
 
@@ -47,11 +47,12 @@ Last updated: 2026-11-28 (base b09ea1a plus the minimap-sync / storage / hover-p
 ## Next steps (in order)
 0. Owner: pull, remove and re-add the WordPress folder (or restart), hover `have_posts()`; status bar shows the symbol count.
 1. Owner: pull, run the app, test (commands in the hand-over message): sidebar folder clicks, split panes, big file, empty tab.
-2. Version constant, About dialog, LICENSE, user README; confirm icon is used in the build. Owner: take 4-5 screenshots (1366x768 or larger) for the Store listing.
+2. Owner: licence decision, then add `LICENSE`; confirm icon is used in the build. (Version, About and README done.) Owner: take 4-5 screenshots (1366x768 or larger) for the Store listing.
 3. Clean-PC test of the `--onedir` build (check `%LOCALAPPDATA%\LitePad` is created and written).
 4. MSIX package + WACK test + Partner Center submission.
 
 ## Changelog (newest first, one line each)
+- 2026-11-28: Added `README.md`; STATUS corrected (version constant and About window already existed).
 - 2026-11-28: Store images generated: `tools/make_store_assets.py` -> `store/Assets/` (53 package images: all tiles, scales, target sizes, unplated variants, splash) and `store/listing/` (300 tile, box art 1080/2160, poster 720x1080/1440x2160, super hero 1920x1080). Still needed: real screenshots from the owner's PC.
 - 2026-11-28: Icons slimmed: `icon.png` 3 MB -> 256 px (66 KB), `icon.ico` now 16-256 px multi-size, `icon.jpg` removed, 2048 px master kept at `assets/icon-master-2048.png` (Store logo source; never load it in the app). Old big files remain in git history.
 - 2026-11-28: Indexer keeps scanning definitions past the 12,000-file list cap, skips uploads/cache folders; status bar shows symbol count; 3 new tests (48 total).
