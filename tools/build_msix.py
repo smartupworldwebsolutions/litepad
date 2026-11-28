@@ -87,6 +87,7 @@ def run_pyinstaller():
         "--name", "LitePad", "--icon", os.path.join(ROOT, "icon.ico"),
         "--manifest", os.path.join(ROOT, "tools", "litepad.manifest"),  # PerMonitorV2 DPI awareness (WACK)
         "--add-data", f"{os.path.join(ROOT, 'Packages')}{os.pathsep}Packages",
+        "--add-data", f"{os.path.join(ROOT, 'data')}{os.pathsep}data",
         "--add-data", f"{os.path.join(ROOT, 'icon.ico')}{os.pathsep}.",
         "--add-data", f"{os.path.join(ROOT, 'icon.png')}{os.pathsep}.",
         "--add-data", f"{os.path.join(ROOT, 'settings.json')}{os.pathsep}.",

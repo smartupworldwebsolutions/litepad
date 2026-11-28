@@ -808,6 +808,21 @@ class DefinitionPopup(QFrame):
         self.move(global_pos)
         self.show()
 
+    def show_core(self, word, rel, global_pos):
+        """No local definition: show where WordPress core defines it (file only, not clickable)."""
+        self._hide_timer.stop()
+        self._hits = []
+        self.word = word
+        safe = rel.split(":")[0].replace("&", "&amp;").replace("<", "&lt;")
+        self.label.setText(
+            f"<b>WordPress core:</b><br>{safe}"
+            "<br><span style='color:#A59F85;'>Add the full WordPress folder to open it.</span>"
+        )
+        self.label.setToolTip("")
+        self.adjustSize()
+        self.move(global_pos)
+        self.show()
+
     def _link_clicked(self, href):
         try:
             fp, ln = self._hits[int(href)]
@@ -1829,6 +1844,19 @@ class LitePadApp(QMainWindow):
         )
         dlg.exec()
 
+    def _wp_core_symbols(self):
+        """WordPress core function/class -> 'wp-includes/file.php:line' (bundled list, loaded once)."""
+        if getattr(self, "_wp_core", None) is None:
+            self._wp_core = {}
+            try:
+                with open(os.path.join(BASE_DIR, "data", "wp_core.json"), "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and isinstance(data.get("symbols"), dict):
+                    self._wp_core = data["symbols"]
+            except (OSError, ValueError):
+                pass
+        return self._wp_core
+
     def _on_hover_dwell(self, ed, pos, x, y):
         """Mouse rests on a word: show where it is defined (Sublime-style popup)."""
         if pos < 0:
@@ -1844,7 +1872,14 @@ class LitePadApp(QMainWindow):
             if not (here and os.path.abspath(fp) == here and ln == line + 1)
         ]
         if not hits:
-            self._def_popup.hide()
+            core = self._wp_core_symbols().get(word) if here and here.lower().endswith(".php") else None
+            if not core:
+                self._def_popup.hide()
+                return
+            if self._def_popup.isVisible() and self._def_popup.word == word:
+                self._def_popup._hide_timer.stop()
+                return
+            self._def_popup.show_core(word, core, ed.mapToGlobal(QPoint(x, y + 22)))
             return
         if self._def_popup.isVisible() and self._def_popup.word == word:
             self._def_popup._hide_timer.stop()

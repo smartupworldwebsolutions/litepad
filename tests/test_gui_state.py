@@ -242,3 +242,28 @@ def test_stale_index_result_is_dropped(app, tmp_path):
     assert "new_func" in app.indexer.definitions
     assert "old_func" not in app.indexer.definitions
     app._train_timer.stop()
+
+
+def test_hover_shows_wordpress_core_when_no_local_definition(app, tmp_path):
+    use = tmp_path / "index.php"
+    use.write_text("<?php\nif ( have_posts() ) :\n")
+    app.indexer.definitions = {}
+    ed = app.new_tab(str(use))
+    app._on_hover_dwell(ed, ed.positionFromLineIndex(1, 7), 10, 10)
+    assert app._def_popup.isVisible()
+    assert "wp-includes/query.php" in app._def_popup.label.text()
+    assert "WordPress core" in app._def_popup.label.text()
+
+
+def test_hover_core_not_used_for_non_php_or_unknown(app, tmp_path):
+    js = tmp_path / "a.js"
+    js.write_text("have_posts();\n")
+    app.indexer.definitions = {}
+    ed = app.new_tab(str(js))
+    app._on_hover_dwell(ed, ed.positionFromLineIndex(0, 3), 10, 10)
+    assert not app._def_popup.isVisible()
+    php = tmp_path / "b.php"
+    php.write_text("<?php\nmy_unknown_fn();\n")
+    ed2 = app.new_tab(str(php))
+    app._on_hover_dwell(ed2, ed2.positionFromLineIndex(1, 3), 10, 10)
+    assert not app._def_popup.isVisible()
