@@ -37,6 +37,7 @@ Repo: `github.com/smartupworldwebsolutions/litepad`, branch `main` (GitHub is th
 | `neural_engine.py` | Local autocomplete + per-editor error state (`editor_states`) |
 | `linter.py` | Error checks per language, tag diagnostics for PHP/HTML |
 | `minimap.py` | Right-side minimap with error ticks |
+| `storage.py` | `user_data_dir()` and atomic JSON writes (use for every file in `DATA_DIR`) |
 | `sidebar_widget.py` | Lazy folder tree |
 | `image_editor.py` | Image tab (`ImageEditorContainer`) |
 | `buffer_index.py`, `project_search.py` | Project index, Goto, find in files |
@@ -51,6 +52,8 @@ Repo: `github.com/smartupworldwebsolutions/litepad`, branch `main` (GitHub is th
 - **Linter line numbers:** anything that preprocesses text (masking PHP, extracting blocks) must keep newlines so reported lines stay correct. Every new linter rule needs a test in `tests/`.
 - `litepad.py` imports everything else; no module may import `litepad.py` (no circular imports).
 - Do not commit `session.json`, `litepad_brain.json`, `keybindings.json`. `settings.json` is the tracked default config. Do not write new files beside the code: use `DATA_DIR`.
+- **Tab groups are falsy when empty** (`QTabWidget`): never write `group or other`; use `is not None`. Edits in inactive panes are linted via `_schedule_lint` / `_run_pending_lint`.
+- Write user files only with `storage.atomic_write_json` (no bare `open(..., "w")` + `json.dump`).
 - Plugins in `Packages/*.py` run on startup; never add untrusted code there.
 - Windows is the primary target (e.g. `creationflags=0x08000000` in `git_gutter.py`, `os.startfile` in the sidebar).
 - Files the owner uploads from his PC may have CRLF line endings; the repo uses LF. Work from the repo copy, diff against it, and never rewrite whole files just to change line endings.

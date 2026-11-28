@@ -1,5 +1,5 @@
 # 03 — Neural engine (`neural_engine.py`, ~900 lines)
-Last checked against code: 2026-11-28 (commit 276bfb7)
+Last checked against code: 2026-11-28 (base b09ea1a plus the minimap-sync / storage / hover-popup commit)
 
 ## What it is
 Not a deep-learning model. A small, fast, local statistical engine: per-language unigram/bigram/trigram counts + a tiny logistic scorer (`weights = [3.4, 2.2, 1.0, 2.8]`, `bias = -1.6`, `_sigmoid`). It ranks completion candidates. No internet, no GPU.
@@ -14,7 +14,7 @@ Not a deep-learning model. A small, fast, local statistical engine: per-language
 ## Class `NeuralCodeBrain(brain_path=BRAIN_FILE)`
 - State: `models` (per-language), `framework_models`, `workspace_frameworks`, `ext_to_lang` (extension -> language; ts/jsx/tsx -> javascript, java/cs/h -> cpp).
 - `load_or_init`: builds framework models in memory every start; loads `litepad_brain.json` if present, else trains on `SEED_CORPUS` and saves.
-- `save()`: writes `{weights, models}` JSON to `BRAIN_FILE` = `%LOCALAPPDATA%\LitePad\litepad_brain.json`. An old brain file beside the code is copied once if the new one is missing.
+- `save()`: writes (atomically, via `storage.atomic_write_json`) `{weights, models}` JSON to `BRAIN_FILE` = `%LOCALAPPDATA%\LitePad\litepad_brain.json`. An old brain file beside the code is copied once if the new one is missing.
 - `train_text(lang, text, save=True)`, `train_folder(folder)`: learn from the user's own code.
 - `scan_workspace_frameworks(folders)`, `detect_active_frameworks(text, file_path)`.
 - `register_language(name, extensions, tokens, pairs=None)`, `register_snippet(lang, trigger, body)`: the plugin API (see 08).

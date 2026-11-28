@@ -13,7 +13,7 @@ Public identifiers, not secrets. Use them in `AppxManifest.xml`. Re-check agains
 - App name "litepad" is already reserved in Partner Center (this closes the name-reservation item below).
 
 ## Blocker 1 — where files are written (DONE in code, needs clean-PC test)
-Status 2026-11-28: `litepad.py` and `neural_engine.py` define `DATA_DIR = %LOCALAPPDATA%\LitePad` (fallback: home folder), create it at import, and copy old settings/keybindings/session/brain files from beside the code once. Plugins are still read from the bundled `Packages/` only (no user plugin folder yet).
+Status 2026-11-28: `storage.user_data_dir()` (used by `litepad.py` and `neural_engine.py`) returns `%LOCALAPPDATA%\LitePad` (fallback: home folder, then the temp folder if the folder cannot be created); settings, keybindings, session and brain are written atomically (`storage.atomic_write_json`: `.tmp` file then `os.replace`, so a crash cannot leave a truncated file), create it at import, and copy old settings/keybindings/session/brain files from beside the code once. Plugins are still read from the bundled `Packages/` only (no user plugin folder yet).
 Original problem (kept for reference): these are written beside the program files: `settings.json`, `keybindings.json`, `session.json`, `litepad_brain.json`, and plugins are read from `Packages/`. In a Store (MSIX) install the program folder is read-only, so saves fail silently.
 Fix: create one helper `user_data_dir()` returning `%LOCALAPPDATA%\LitePad\` (create if missing); use it in `litepad.py` (3 constants) and `neural_engine.py` (`BRAIN_FILE`); on first run copy defaults from the program folder; keep `Packages/` (bundled) plus a user `Packages/` in the data dir.
 

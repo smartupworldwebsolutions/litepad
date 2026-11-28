@@ -5,10 +5,10 @@ import os
 import re
 import time
 
+from storage import atomic_write_json, user_data_dir
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-LOCAL_APP_DATA = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-DATA_DIR = os.path.join(LOCAL_APP_DATA, "LitePad")
-os.makedirs(DATA_DIR, exist_ok=True)
+DATA_DIR = user_data_dir()
 BRAIN_FILE = os.path.join(DATA_DIR, "litepad_brain.json")
 _LEGACY_BRAIN_FILE = os.path.join(BASE_DIR, "litepad_brain.json")
 if not os.path.exists(BRAIN_FILE) and os.path.isfile(_LEGACY_BRAIN_FILE):
@@ -515,8 +515,7 @@ class NeuralCodeBrain:
 
     def save(self):
         try:
-            with open(self.brain_path, "w", encoding="utf-8") as f:
-                json.dump({"weights": self.weights, "models": self.models}, f)
+            atomic_write_json(self.brain_path, {"weights": self.weights, "models": self.models})
         except OSError:
             pass
 

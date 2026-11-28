@@ -8,7 +8,7 @@ Last checked against code: 2026-11-28 (commit 276bfb7; minimap section: minimap 
 - `_check_conflicts`, `validate_and_accept` block duplicate shortcuts; `restore_all_defaults`; `get_results()` returns (settings, hotkeys) for `LitePadApp` to save.
 
 ## minimap.py — `CodeMinimap(editor)`
-Last checked against code: 2026-11-28 (minimap guard commit, on top of 276bfb7)
+Last checked against code: 2026-11-28 (base b09ea1a plus the minimap-sync / storage / hover-popup commit)
 
 Right-side painter widget (default 110 px, user-resizable 60-320 px by dragging its left edge). Created per editor in `EditorTabContainer` when `show_minimap` is true; toggled with Ctrl+M (`LitePadApp.toggle_minimap`).
 
@@ -20,7 +20,7 @@ Right-side painter widget (default 110 px, user-resizable 60-320 px by dragging 
   - Manual mode: cursor/scroll updates (`SCN_UPDATEUI`) only repaint; they no longer restart the scan timer.
   - Hidden / zero-size widget: `_rebuild_cache` does nothing (pixmap dropped), `paintEvent` returns before creating a `QPainter`; `showEvent` rebuilds the cache and rescans when the tab becomes visible again.
 - **Host hooks (litepad.py):** `_reset_container_error_state` and the empty-text branch of `analyze_current_tab` call `minimap.clear_errors()`; the normal path calls `minimap.set_error_lines(...)`.
-- Not covered: if a text change happens in an editor that is not the active tab (e.g. file reloaded in another pane), its ticks stay stale until that tab is analysed again (switching to it does that).
+- Inactive panes / tabs: fixed. An edit in any text tab schedules `_run_pending_lint`, which refreshes the minimap ticks of edited non-active tabs through `_lint_background` (see 01). Covered by `tests/test_gui_state.py`.
 
 ## Rules / traps
 - Adding a new action: add id to `DEFAULT_HOTKEYS`, register with `_add_action`, it then appears in the Keybindings tab automatically.

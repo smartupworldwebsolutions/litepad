@@ -2,12 +2,13 @@ import json
 import os
 import re
 import sys
-from PyQt6.QtCore import Qt, QTimer, QEasingCurve, QVariantAnimation
+from PyQt6.QtCore import Qt, QPoint, QTimer, QEasingCurve, QVariantAnimation
 from PyQt6.QtGui import QAction, QColor, QIcon, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication,
     QDialog,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -34,6 +35,7 @@ from buffer_index import ProjectIndexer, fuzzy_score
 from sidebar_widget import SidebarWidget
 from settings_dialog import PreferencesDialog
 from minimap import CodeMinimap
+from storage import atomic_write_json, user_data_dir
 from git_gutter import compute_git_diff_markers
 from project_search import ProjectSearchPanel
 from image_editor import ImageEditorContainer, is_image_file
@@ -41,9 +43,7 @@ from image_editor import ImageEditorContainer, is_image_file
 __version__ = "1.0.0"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-LOCAL_APP_DATA = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-DATA_DIR = os.path.join(LOCAL_APP_DATA, "LitePad")
-os.makedirs(DATA_DIR, exist_ok=True)
+DATA_DIR = user_data_dir()
 
 KEYBINDINGS_FILE = os.path.join(DATA_DIR, "keybindings.json")
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -64,6 +64,9 @@ for _legacy_name, _target_path in (
             pass
 
 SCI_SETMARGINLEFT = 2155
+SCI_SETMOUSEDWELLTIME = 2264
+DEFINITION_HOVER_MS = 450
+MAX_POPUP_DEFINITIONS = 8
 SCI_SETMARGINRIGHT = 2157
 SCI_SETMULTIPLESELECTION = 2563
 SCI_SETADDITIONALSELECTIONTYPING = 2565
@@ -746,6 +749,70 @@ class EditorTabContainer(QWidget):
         layout.addWidget(self.minimap)
 
 
+class DefinitionPopup(QFrame):
+    """Sublime-style hover popup: 'Definitions:' with clickable file:line links."""
+
+    def __init__(self, on_open, parent=None):
+        super().__init__(parent, Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setStyleSheet(
+            "QFrame { background-color: #3E3D32; border: 1px solid #75715E; }"
+            "QLabel { color: #F8F8F2; padding: 6px 10px; border: none; font-size: 12px; }"
+        )
+        self._on_open = on_open
+        self.word = None
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self.hide)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.label = QLabel()
+        self.label.setTextFormat(Qt.TextFormat.RichText)
+        self.label.setOpenExternalLinks(False)
+        self.label.linkActivated.connect(self._link_clicked)
+        lay.addWidget(self.label)
+
+    def show_definitions(self, word, hits, global_pos):
+        self._hide_timer.stop()
+        rows = []
+        for i, (fp, ln) in enumerate(hits[:MAX_POPUP_DEFINITIONS]):
+            name = os.path.basename(fp).replace("&", "&amp;").replace("<", "&lt;")
+            rows.append(f'<a href="{i}" style="color:#66D9EF;">{name}:{ln}</a>')
+        more = len(hits) - MAX_POPUP_DEFINITIONS
+        if more > 0:
+            rows.append(f"... and {more} more (F12 lists all)")
+        self._hits = hits[:MAX_POPUP_DEFINITIONS]
+        self.word = word
+        self.label.setText("<b>Definitions:</b><br>" + "<br>".join(rows))
+        self.label.setToolTip("\n".join(fp for fp, _ in self._hits))
+        self.adjustSize()
+        self.move(global_pos)
+        self.show()
+
+    def _link_clicked(self, href):
+        try:
+            fp, ln = self._hits[int(href)]
+        except (ValueError, IndexError, AttributeError):
+            return
+        self.hide()
+        self._on_open(fp, ln)
+
+    def schedule_hide(self, ms=350):
+        self._hide_timer.start(ms)
+
+    def enterEvent(self, event):
+        self._hide_timer.stop()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.schedule_hide(150)
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self.word = None
+        super().hideEvent(event)
+
+
 class LitePadApp(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -765,6 +832,8 @@ class LitePadApp(QMainWindow):
 
         self.tab_groups = []
         self.active_group = None
+        self._def_popup = DefinitionPopup(self.open_path_at_line, self)
+        self._lint_pending = set()  # id(container) of tabs edited since the last lint run
 
         self.apply_theme()
         self.setup_ui()
@@ -773,7 +842,7 @@ class LitePadApp(QMainWindow):
 
         self.lint_timer = QTimer(self)
         self.lint_timer.setSingleShot(True)
-        self.lint_timer.timeout.connect(self.analyze_current_tab)
+        self.lint_timer.timeout.connect(self._run_pending_lint)
 
         self.restore_session()
 
@@ -791,8 +860,7 @@ class LitePadApp(QMainWindow):
 
     def save_settings(self):
         try:
-            with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-                json.dump(self.settings, f, indent=2)
+            atomic_write_json(SETTINGS_FILE, self.settings, indent=2)
         except OSError:
             pass
 
@@ -831,8 +899,7 @@ class LitePadApp(QMainWindow):
 
     def save_hotkeys(self):
         try:
-            with open(KEYBINDINGS_FILE, "w", encoding="utf-8") as f:
-                json.dump(self.hotkeys, f, indent=2)
+            atomic_write_json(KEYBINDINGS_FILE, self.hotkeys, indent=2)
         except OSError:
             pass
 
@@ -903,7 +970,41 @@ class LitePadApp(QMainWindow):
         self.tab_groups.append(tw)
         return tw
 
+    def _schedule_lint(self, container):
+        self._lint_pending.add(id(container))
+        self.lint_timer.start(250)
+
+    def _run_pending_lint(self):
+        """Lint the active tab (full UI update) and any other edited tab (error marks + minimap only)."""
+        pending = self._lint_pending
+        self._lint_pending = set()
+        active = self.current_container()
+        self.analyze_current_tab()
+        for _g, _i, c in self.iter_all_containers():
+            if c is not active and id(c) in pending and isinstance(c, EditorTabContainer):
+                self._lint_background(c)
+
+    def _lint_background(self, container):
+        """Refresh error marks and minimap ticks of a tab that is not the active one."""
+        ed = container.editor
+        key = id(ed)
+        text = ed.text()
+        if not text or not text.strip():
+            self._reset_container_error_state(container)
+            return
+        errors = check_errors(
+            text,
+            ed.auto_detect_and_style(),
+            neural_brain=self.neural,
+            file_path=ed.file_path,
+            editor_key=key,
+        )
+        ed.highlight_errors(errors)
+        if hasattr(container, "minimap"):
+            container.minimap.set_error_lines([ln for ln, _ in errors])
+
     def _reset_container_error_state(self, container):
+        self._lint_pending.discard(id(container))
         if isinstance(container, EditorTabContainer):
             ed = container.editor
             self.neural.reset_editor_state(id(ed))
@@ -1194,7 +1295,8 @@ class LitePadApp(QMainWindow):
                     yield g, i, w
 
     def current_container(self):
-        g = self.active_group or (self.tab_groups[0] if self.tab_groups else None)
+        # NOTE: an empty QTabWidget is falsy in Python, so never use `or` on groups.
+        g = self.active_group if self.active_group is not None else (self.tab_groups[0] if self.tab_groups else None)
         if not g:
             return None
         w = g.currentWidget()
@@ -1214,7 +1316,7 @@ class LitePadApp(QMainWindow):
         return -1
 
     def new_tab(self, file_path=None, group=None):
-        target_group = group or self.active_group or self.tab_groups[0]
+        target_group = group if group is not None else (self.active_group if self.active_group is not None else self.tab_groups[0])
         empty_untitled_idx = self._find_empty_untitled_tab(target_group) if file_path else -1
 
         if file_path and is_image_file(file_path):
@@ -1254,7 +1356,11 @@ class LitePadApp(QMainWindow):
         self.active_group = target_group
 
         ed.modificationChanged.connect(lambda mod, c=container: self.on_mod_changed(c, mod))
-        ed.textChanged.connect(lambda: self.lint_timer.start(250))
+        ed.textChanged.connect(lambda c=container: self._schedule_lint(c))
+        ed.SendScintilla(SCI_SETMOUSEDWELLTIME, DEFINITION_HOVER_MS)
+        ed.SCN_DWELLSTART.connect(lambda pos, x, y, e=ed: self._on_hover_dwell(e, pos, x, y))
+        ed.SCN_DWELLEND.connect(lambda pos, x, y: self._def_popup.schedule_hide())
+        ed.textChanged.connect(self._def_popup.hide)
         ed.cursorPositionChanged.connect(self.update_cursor_status)
         ed.userListActivated.connect(self.on_user_list_selected)
         ed.SCN_FOCUSIN.connect(lambda g=target_group: self._set_active_group(g))
@@ -1656,6 +1762,28 @@ class LitePadApp(QMainWindow):
         )
         dlg.exec()
 
+    def _on_hover_dwell(self, ed, pos, x, y):
+        """Mouse rests on a word: show where it is defined (Sublime-style popup)."""
+        if pos < 0:
+            return
+        line, col = ed.lineIndexFromPosition(pos)
+        word = ed.wordAtLineIndex(line, col)
+        if not word:
+            self._def_popup.hide()
+            return
+        here = os.path.abspath(ed.file_path) if ed.file_path else None
+        hits = [
+            (fp, ln) for fp, ln in self.indexer.lookup_definition(word)
+            if not (here and os.path.abspath(fp) == here and ln == line + 1)
+        ]
+        if not hits:
+            self._def_popup.hide()
+            return
+        if self._def_popup.isVisible() and self._def_popup.word == word:
+            self._def_popup._hide_timer.stop()
+            return
+        self._def_popup.show_definitions(word, hits, ed.mapToGlobal(QPoint(x, y + 22)))
+
     def goto_definition(self):
         """F12: Jumps to the definition of the function or class under the cursor across the project."""
         ed = self.current_editor()
@@ -1726,7 +1854,7 @@ class LitePadApp(QMainWindow):
             self.status.showMessage("Preferences & key bindings saved")
 
     def close_active_tab(self):
-        g = self.active_group or self.tab_groups[0]
+        g = self.active_group if self.active_group is not None else self.tab_groups[0]
         self.close_tab_in_group(g, g.currentIndex())
 
     def close_tab_in_group(self, group, index):
@@ -1773,8 +1901,7 @@ class LitePadApp(QMainWindow):
             "active_index": self.tab_groups[0].currentIndex() if self.tab_groups else 0,
         }
         try:
-            with open(SESSION_FILE, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
+            atomic_write_json(SESSION_FILE, data, indent=2)
         except OSError:
             pass
 
@@ -1786,10 +1913,18 @@ class LitePadApp(QMainWindow):
                     data = json.load(f)
             except Exception:
                 data = {}
-        self._sidebar_width = max(160, int(data.get("sidebar_width", 240)))
+        if not isinstance(data, dict):
+            data = {}
+        try:
+            self._sidebar_width = max(160, int(data.get("sidebar_width", 240)))
+        except (TypeError, ValueError):
+            self._sidebar_width = 240
         folders = data.get("folders", [])
-        if not folders and data.get("last_folder"):
+        if not isinstance(folders, list):
+            folders = []
+        if not folders and isinstance(data.get("last_folder"), str) and data["last_folder"]:
             folders = [data["last_folder"]]
+        folders = [fp for fp in folders if isinstance(fp, str) and fp]
         for fp in folders:
             self.sidebar.add_folder(fp, emit_signal=False)
         if self.sidebar.folder_paths:
@@ -1801,8 +1936,11 @@ class LitePadApp(QMainWindow):
                 self.main_splitter.setSizes([self._sidebar_width, max(600, self.width() - self._sidebar_width)])
 
         restored = 0
-        for fp in data.get("open_files", []):
-            if os.path.isfile(fp):
+        open_files = data.get("open_files", [])
+        if not isinstance(open_files, list):
+            open_files = []
+        for fp in open_files:
+            if isinstance(fp, str) and os.path.isfile(fp):
                 try:
                     self.new_tab(fp)
                     restored += 1
@@ -1812,7 +1950,7 @@ class LitePadApp(QMainWindow):
             self.new_tab()
         else:
             idx = data.get("active_index", 0)
-            if 0 <= idx < self.tab_groups[0].count():
+            if isinstance(idx, int) and 0 <= idx < self.tab_groups[0].count():
                 self.tab_groups[0].setCurrentIndex(idx)
 
     def trigger_undo(self):

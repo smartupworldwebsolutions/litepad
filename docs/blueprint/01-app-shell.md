@@ -1,18 +1,18 @@
 # 01 — App shell (`litepad.py`, class `LitePadApp`, lines ~660-1603)
-Last checked against code: 2026-11-27 (commit b5460df)
+Last checked against code: 2026-11-28 (base b09ea1a plus the minimap-sync / storage / hover-popup commit)
 
 ## What it does
 Main window (`QMainWindow`, 1320x820, title "LitePad"). Owns everything: neural brain, project indexer, settings, hotkeys, sidebar, tab groups, error panel, find bar, status bar, menus, session.
 
 ## Module-level constants (top of file)
-- `BASE_DIR` = folder of `litepad.py` (read-only program files, bundled `Packages/` = PACKAGES_DIR). `DATA_DIR` = `%LOCALAPPDATA%\LitePad` (created at import) holds `settings.json` (SETTINGS_FILE), `keybindings.json` (KEYBINDINGS_FILE), `session.json` (SESSION_FILE). Old copies beside the code are copied once to DATA_DIR if missing (legacy migration at import).
+- `BASE_DIR` = folder of `litepad.py` (read-only program files, bundled `Packages/` = PACKAGES_DIR). `DATA_DIR = storage.user_data_dir()` = `%LOCALAPPDATA%\LitePad` (created at import; falls back to the temp folder if that cannot be created) holds `settings.json` (SETTINGS_FILE), `keybindings.json` (KEYBINDINGS_FILE), `session.json` (SESSION_FILE). Old copies beside the code are copied once to DATA_DIR if missing (legacy migration at import).
 - `DEFAULT_SETTINGS`: font_size 10, tab_width 4, use_spaces True, word_wrap False, show_line_numbers True, indent_guides True, show_minimap True.
 - `DEFAULT_HOTKEYS`: ~35 actions (new_file Ctrl+N ... layout_grid_4 Alt+Shift+5). Hotkey keys are action ids used by `_add_action` and the preferences dialog.
 - `FILE_FILTERS`: open-dialog filter string.
 - `SCI_*` numbers: raw Scintilla message ids used with `SendScintilla` (multi-selection, margins).
 
 ## Start-up order (`__init__`)
-neural brain -> indexer -> load settings -> load hotkeys -> `apply_theme` -> `setup_ui` -> `setup_menus` -> `load_plugins(PACKAGES_DIR, self)` (plugins receive the app object as `api`) -> lint timer (single shot, calls `analyze_current_tab`) -> `restore_session`.
+neural brain -> indexer -> load settings -> load hotkeys -> `apply_theme` -> `setup_ui` -> `setup_menus` -> `load_plugins(PACKAGES_DIR, self)` (plugins receive the app object as `api`) -> lint timer (single shot, calls `_run_pending_lint`) -> `restore_session`. `self._lint_pending` and `self._def_popup` are created earlier, next to `tab_groups`.
 Entry: `if __name__ == "__main__"` creates `QApplication`, shows window.
 
 ## Key parts
@@ -23,6 +23,10 @@ Entry: `if __name__ == "__main__"` creates `QApplication`, shows window.
 - **Files:** `open_path`, `open_path_at_line`, `open_file_dialog`, `open_folder_dialog`, `save_current`, `save_current_as` (works for both text and image containers).
 - **Sidebar:** `toggle_sidebar` animates width (`QVariantAnimation`); `_on_sidebar_folders_changed` re-indexes folders (indexer + neural framework scan).
 - **Palettes / navigation:** `open_goto_anything`, `open_goto_symbol`, `goto_definition`, `open_command_palette` use `QuickPalette` (see 05).
+- **Lint scheduling (inactive panes):** every editor's `textChanged` calls `_schedule_lint(container)`, which records `id(container)` in `_lint_pending` and restarts the 250 ms timer. `_run_pending_lint` runs `analyze_current_tab` (full UI: badges, panel, minimap) for the active tab, then `_lint_background(container)` for every other edited text tab (error highlights + `minimap.set_error_lines`/`clear_errors` only, same `editor_key`, same large-file guards). `_reset_container_error_state` also removes the container from `_lint_pending`.
+- **Never use `or` on tab groups:** an EMPTY `QTabWidget` is falsy in Python (`__len__`). `new_tab`, `current_container`, `close_active_tab` use `is not None`. The old `group or self.active_group` put the tab of a just-emptied / just-created split pane into another pane.
+- **Session file robustness:** `restore_session` tolerates wrong types (non-dict JSON, bad `sidebar_width`, non-list `folders`/`open_files`, non-int `active_index`). All state files are written with `storage.atomic_write_json` (temp file + `os.replace`). NOT saved yet: split layout and which pane holds which file (restart = single pane, all files in pane 1); untitled/unsaved tabs.
+- **Hover definitions:** `DefinitionPopup` (class above `LitePadApp`) + `_on_hover_dwell`; see blueprint 05.
 - **Error panel:** `toggle_error_panel`, `analyze_current_tab` (runs `check_errors`, highlights lines), `jump_to_problem`.
 - **Find / replace:** `toggle_find_bar`, `find_next`, `replace_one`, `replace_all`; find-in-files via `ProjectSearchPanel`.
 - **Session:** `save_session` writes folders, sidebar state, open files, active index; `restore_session` reopens. Called from `closeEvent`.

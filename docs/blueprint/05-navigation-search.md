@@ -1,5 +1,5 @@
 # 05 — Navigation and search (`sidebar_widget.py`, `buffer_index.py`, `project_search.py`, `QuickPalette` in `litepad.py`)
-Last checked against code: 2026-11-28 (commit 276bfb7)
+Last checked against code: 2026-11-28 (base b09ea1a plus the minimap-sync / storage / hover-popup commit)
 
 ## sidebar_widget.py — `SidebarWidget`
 Lazy-loading multi-root folder tree. Signals: `file_opened(str)`, `folders_changed(list)`. Items store data under `ROLE_PATH/ROLE_IS_DIR/ROLE_IS_ROOT/ROLE_LOADED`. `IconFactory` draws icons in code (no image files). `CompactRowDelegate` makes rows compact. Methods: `add_folder`, `remove_root_folder`, `folder_paths` property, `_populate_children` (loads on expand), `_show_context_menu`. Rows use one `QStandardItemModel`; each folder starts with an invisible placeholder row (`ROLE_IS_EMPTY_PLACEHOLDER`) so the expand arrow shows before the folder is read.
@@ -26,4 +26,5 @@ Reusable popup list: `QuickPalette(title, placeholder, items, on_select, symbols
 - `ConfirmDeleteDialog` guards Delete (file or folder, permanent). Root folders only offer "Remove Folder from Project", never Delete/Rename.
 - Sidebar talks to the app only through `file_opened` and `folders_changed`; it knows nothing about tabs or error state.
 - Duplicate `SKIP_DIRS` in `buffer_index.py` and `project_search.py`: change both or unify.
+- Hover definitions (Sublime-style): `new_tab` sets `SCI_SETMOUSEDWELLTIME` (450 ms) and connects `SCN_DWELLSTART` -> `LitePadApp._on_hover_dwell(editor, pos, x, y)`: word under the mouse -> `indexer.lookup_definition` (hits on the hovered line of the same file are dropped) -> `DefinitionPopup.show_definitions` ("Definitions:" with clickable `file:line` links, max 8, click = `open_path_at_line`). Popup hides on text change, after `SCN_DWELLEND` (350 ms, cancelled while the mouse is over the popup) and when no definition is known. It only knows folders added in the sidebar; the index stops at 12,000 files and skips files over 350 KB, so huge trees (WordPress core + plugins) may miss symbols.
 - F12 Goto Definition uses the word under the cursor and the regex index; no language server.
