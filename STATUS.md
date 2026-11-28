@@ -47,11 +47,12 @@ Last updated: 2026-11-28 (base b09ea1a plus the minimap-sync / storage / hover-p
 ## Next steps (in order)
 0. Owner: pull, remove and re-add the WordPress folder (or restart), hover `have_posts()`; status bar shows the symbol count.
 1. Owner: pull, run the app, test (commands in the hand-over message): sidebar folder clicks, split panes, big file, empty tab.
-2. Version constant, About dialog, LICENSE, user README; confirm icon is used in the build.
+2. Version constant, About dialog, LICENSE, user README; confirm icon is used in the build. Owner: take 4-5 screenshots (1366x768 or larger) for the Store listing.
 3. Clean-PC test of the `--onedir` build (check `%LOCALAPPDATA%\LitePad` is created and written).
 4. MSIX package + WACK test + Partner Center submission.
 
 ## Changelog (newest first, one line each)
+- 2026-11-28: Store images generated: `tools/make_store_assets.py` -> `store/Assets/` (53 package images: all tiles, scales, target sizes, unplated variants, splash) and `store/listing/` (300 tile, box art 1080/2160, poster 720x1080/1440x2160, super hero 1920x1080). Still needed: real screenshots from the owner's PC.
 - 2026-11-28: Icons slimmed: `icon.png` 3 MB -> 256 px (66 KB), `icon.ico` now 16-256 px multi-size, `icon.jpg` removed, 2048 px master kept at `assets/icon-master-2048.png` (Store logo source; never load it in the app). Old big files remain in git history.
 - 2026-11-28: Indexer keeps scanning definitions past the 12,000-file list cap, skips uploads/cache folders; status bar shows symbol count; 3 new tests (48 total).
 - 2026-11-28: Minimap/error sync for inactive panes (`_schedule_lint`/`_run_pending_lint`/`_lint_background`); fixed empty-pane-is-falsy bug in `new_tab`/`current_container`/`close_active_tab`; new `storage.py` (atomic writes, safe data folder); `restore_session` hardened; Sublime-style hover definitions popup; 26 new tests (45 total).

@@ -18,7 +18,13 @@ Original problem (kept for reference): these are written beside the program file
 Fix: create one helper `user_data_dir()` returning `%LOCALAPPDATA%\LitePad\` (create if missing); use it in `litepad.py` (3 constants) and `neural_engine.py` (`BRAIN_FILE`); on first run copy defaults from the program folder; keep `Packages/` (bundled) plus a user `Packages/` in the data dir.
 
 ## Needed before packaging
-- App icon (.ico plus Store tile PNG sizes), version constant, About dialog, LICENSE, user README.
+- App icon: DONE 2026-11-28. Master `assets/icon-master-2048.png` (opaque 2048 px; never load it in the app). `python tools/make_store_assets.py` (Pillow) regenerates everything:
+  - `icon.ico` (16-256 px) and `icon.png` (256 px) in the repo root, used by the app window.
+  - `store/Assets/` (53 files) for `AppxManifest.xml`: `Square44x44Logo`, `Square150x150Logo`, `SmallTile` (71), `LargeTile` (310), `Wide310x150Logo`, `StoreLogo` (50), `SplashScreen` (620x300), each at `.scale-100/125/150/200/400`; `Square44x44Logo.targetsize-16/24/32/48/256` plus `_altform-unplated` and `_altform-lightunplated` variants (needed so Windows draws no coloured plate behind the taskbar icon); plain-name fallbacks. Microsoft's minimum: medium tile at 100%; the full set is recommended.
+  - `store/listing/` for the Partner Center listing: `app-tile-1to1-300x300` (Store prefers it over the package icon), `box-art-1to1` 1080 and 2160 (required, PNG, no transparency), `poster-art-2to3` 720x1080 and 1440x2160 (recommended), `super-hero-16to9-1920x1080` (optional).
+  - STILL NEEDED from the owner's PC: 1-10 real screenshots (at least 1; 1366x768 or larger; 4+ recommended) of LitePad (editor with code, split panes, sidebar, minimap, error panel). Cannot be generated in the cloud.
+  - The manifest must point at `Assets\<Name>.png` (without scale/targetsize suffix); Windows picks the right file. After adding or changing assets, regenerate the PRI file (MakePri / packaging tool).
+- Version constant, About dialog, LICENSE, user README.
 - Privacy policy URL (app is offline; say no data collected). Store listing text, screenshots (at least 1; 1366x768 or larger).
 - Decide the plugin question (see 08).
 - Make sure startup is fast and the app does not need git, Python, or admin rights.
