@@ -47,3 +47,5 @@ Entry: `if __name__ == "__main__"` creates `QApplication`, shows window.
 - `close_tab_in_group` now calls `container.deleteLater()` (old open bug 6).
 
 - 2026-12-01: DEFAULT_HOTKEYS now follow Sublime defaults (chords supported); CHANGED_DEFAULTS migrates old saved keys; SingleStrokeKeyEdit records 2-step chords.
+
+- 2026-12-01 (checked against code): preview tabs. Sidebar emits file_previewed (single click) vs file_opened (double click). LitePadApp.preview_path/lock_preview/_preview hold the one temporary container; on_mod_changed locks it; open_path locks it; close_tab clears it.

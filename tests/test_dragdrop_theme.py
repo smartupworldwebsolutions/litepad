@@ -379,3 +379,33 @@ def test_misc_line_commands(app):
     ed.setCursorPosition(0, 0)
     ed.goto_bookmark(True)
     assert ed.getCursorPosition()[0] == 1
+
+
+def test_preview_tabs(tmp_path):
+    import litepad
+    from PyQt6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    w = litepad.LitePadApp()
+    files = []
+    for n in ("a.txt", "b.txt", "c.txt"):
+        p = tmp_path / n
+        p.write_text("x\n")
+        files.append(str(p))
+    count = lambda: sum(1 for _ in w.iter_all_containers())
+    w.preview_path(files[0]); n1 = count()
+    w.preview_path(files[1])                       # replaces preview
+    assert count() == n1
+    paths = [w._container_path(c) for _, _, c in w.iter_all_containers()]
+    assert files[0] not in paths and files[1] in paths
+    w.open_path(files[1])                          # double click locks
+    assert w._preview is None
+    w.preview_path(files[2])                       # new preview next to locked one
+    assert count() == n1 + 1
+    ed = w.current_editor(); ed.insertAt("zz", 0, 0)   # edit locks
+    assert w._preview is None
+    w.preview_path(files[0])
+    assert w._preview is not None and count() == n1 + 2
+    w.preview_path(files[1])                       # already open: switch, no new tab
+    assert count() == n1 + 2 and w._preview is not None
+    w.preview_path(files[2])                       # still locked tab c
+    assert count() == n1 + 2

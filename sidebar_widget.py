@@ -200,6 +200,7 @@ class SidebarModel(QStandardItemModel):
 class SidebarTreeView(QTreeView):
     dir_toggled = pyqtSignal(object)
     file_activated = pyqtSignal(object)
+    file_clicked = pyqtSignal(object)   # single click on a file -> preview tab
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -211,6 +212,8 @@ class SidebarTreeView(QTreeView):
                     self.dir_toggled.emit(idx)
                     event.accept()
                     return
+                if item and not item.data(ROLE_IS_DIR) and not item.data(ROLE_IS_EMPTY_PLACEHOLDER):
+                    self.file_clicked.emit(idx)
         super().mousePressEvent(event)
 
     def mouseDoubleClickEvent(self, event):
@@ -233,6 +236,7 @@ class SidebarWidget(QWidget):
     """Sublime-standard single unified lazy-loaded folder tree."""
 
     file_opened = pyqtSignal(str)
+    file_previewed = pyqtSignal(str)
     folders_changed = pyqtSignal(list)
 
     def __init__(self, parent=None):
@@ -306,6 +310,7 @@ class SidebarWidget(QWidget):
 
         self.tree.dir_toggled.connect(self._toggle_dir_index)
         self.tree.file_activated.connect(self._open_file_index)
+        self.tree.file_clicked.connect(self._preview_file_index)
         self.tree.doubleClicked.connect(self._on_double_clicked)
         self.tree.customContextMenuRequested.connect(self._show_context_menu)
         layout.addWidget(self.tree, 1)
@@ -421,6 +426,14 @@ class SidebarWidget(QWidget):
         path = item.data(ROLE_PATH)
         if path and os.path.isfile(path):
             self.file_opened.emit(path)
+
+    def _preview_file_index(self, index):
+        item = self.model.itemFromIndex(index) if index.isValid() else None
+        if not item or item.data(ROLE_IS_DIR) or item.data(ROLE_IS_EMPTY_PLACEHOLDER):
+            return
+        path = item.data(ROLE_PATH)
+        if path and os.path.isfile(path):
+            self.file_previewed.emit(path)
 
     def _on_double_clicked(self, index):
         if not index.isValid():

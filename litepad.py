@@ -1371,6 +1371,8 @@ class LitePadApp(QMainWindow):
         self.actions_map = {}
         self.word_wrap_enabled = bool(self.settings.get("word_wrap", False))
         self.minimap_enabled = bool(self.settings.get("show_minimap", True))
+        self.preview_tabs_enabled = bool(self.settings.get("preview_tabs", True))
+        self._preview = None  # the one temporary (sidebar single-click) tab container
         self.error_panel_enabled = False
         self.closed_files_history = []
         self._sidebar_width = 240
@@ -1701,6 +1703,7 @@ class LitePadApp(QMainWindow):
 
         self.sidebar = SidebarWidget(self)
         self.sidebar.file_opened.connect(self.open_path)
+        self.sidebar.file_previewed.connect(self.preview_path)
         self.sidebar.folders_changed.connect(self._on_sidebar_folders_changed)
         self.sidebar.setMinimumWidth(0)
         self.sidebar.hide()
@@ -2131,6 +2134,8 @@ class LitePadApp(QMainWindow):
         return ed
 
     def on_mod_changed(self, container, modified):
+        if modified:
+            self.lock_preview(container)       # editing makes a preview tab permanent
         for g in self.tab_groups:
             idx = g.indexOf(container)
             if idx != -1:
@@ -2313,10 +2318,67 @@ class LitePadApp(QMainWindow):
                 self.sidebar.show()
                 self.main_splitter.setSizes([self._sidebar_width, max(600, self.width() - self._sidebar_width)])
 
+    # ---- preview (temporary) tabs, like Sublime's sidebar single click ----
+    def _container_path(self, c):
+        return c.file_path if isinstance(c, ImageEditorContainer) else c.editor.file_path
+
+    def _set_preview_look(self, container, on):
+        for g in self.tab_groups:
+            i = g.indexOf(container)
+            if i != -1:
+                g.tabBar().setTabTextColor(i, QColor("#A6A69A") if on else QColor())
+                g.setTabToolTip(i, "Preview tab: click another file to replace it, edit it to keep it" if on else "")
+
+    def lock_preview(self, container=None):
+        if self._preview is not None and (container is None or container is self._preview):
+            self._set_preview_look(self._preview, False)
+            self._preview = None
+
+    def preview_path(self, path):
+        if not self.preview_tabs_enabled:
+            return self.open_path(path)
+        for g, idx, container in self.iter_all_containers():
+            cfp = self._container_path(container)
+            if cfp and os.path.abspath(cfp) == os.path.abspath(path):
+                g.setCurrentIndex(idx)          # already open (locked or preview): just switch
+                self.active_group = g
+                self.update_title()
+                self.update_editor_status_badges()
+                self.analyze_current_tab()
+                return
+        old = self._preview
+        old_group = None
+        if old is not None:
+            for g in self.tab_groups:
+                if g.indexOf(old) != -1:
+                    old_group = g
+        try:
+            new_tab_ed = self.new_tab(path, group=old_group)
+        except (PermissionError, OSError) as e:
+            QMessageBox.warning(self, "Cannot Open File", f"Cannot open file:\n{path}\n\n{e}")
+            return
+        newc = None
+        for g, idx, c in self.iter_all_containers():
+            cfp = self._container_path(c)
+            if cfp and os.path.abspath(cfp) == os.path.abspath(path):
+                newc = c
+        if old is not None and old_group is not None and old_group.indexOf(old) != -1:
+            i = old_group.indexOf(old)
+            self._reset_container_error_state(old)
+            old_group.removeTab(i)
+            old.deleteLater()
+            j = old_group.indexOf(newc) if newc is not None else -1
+            if j != -1 and j != i:
+                old_group.tabBar().moveTab(j, i)   # take the old preview's place
+        self._preview = newc
+        if newc is not None:
+            self._set_preview_look(newc, True)
+
     def open_path(self, path):
         for g, idx, container in self.iter_all_containers():
             cfp = container.file_path if isinstance(container, ImageEditorContainer) else container.editor.file_path
             if cfp and os.path.abspath(cfp) == os.path.abspath(path):
+                self.lock_preview(container)    # double click / Open locks a preview tab
                 g.setCurrentIndex(idx)
                 self.active_group = g
                 self.update_title()
@@ -2788,6 +2850,8 @@ class LitePadApp(QMainWindow):
         if ed and ed.file_path:
             self.closed_files_history.append(ed.file_path)
         self._reset_container_error_state(container)
+        if container is self._preview:
+            self._preview = None
         group.removeTab(index)
         container.deleteLater()
         if group.count() == 0:
