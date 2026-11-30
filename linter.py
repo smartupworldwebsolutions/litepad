@@ -520,7 +520,9 @@ def lint_json(text):
     return errors
 
 
-def lint_markup(text):
+def lint_markup(text, fragment=False):
+    """fragment=True (PHP templates): header.php opens a <div> that footer.php closes, so a
+    closing tag with no opener (or an opener never closed) in ONE file is normal, not an error."""
     errors = []
     masked = _mask_php_blocks(text)
     try:
@@ -534,9 +536,13 @@ def lint_markup(text):
         cleaned = repaired.replace(_PHP_MARK, " ")
         parser = _HTMLChecker()
         parser.feed(cleaned)
-        errors.extend(parser.errors)
-        for tag, line_no in parser.stack:
-            errors.append((line_no, f"Unclosed tag <{tag}>"))
+        for ln, msg in parser.errors:
+            if fragment and msg.startswith("Unexpected closing tag"):
+                continue
+            errors.append((ln, msg))
+        if not fragment:
+            for tag, line_no in parser.stack:
+                errors.append((line_no, f"Unclosed tag <{tag}>"))
     except Exception as e:
         errors.append((1, f"Markup Error: {e}"))
     return errors
@@ -595,7 +601,8 @@ def check_errors(text, lang, neural_brain=None, file_path=None, editor_key=None)
         errors.extend(lint_json(text))
 
     if "html" in active_packages:
-        errors.extend(lint_markup(text))
+        is_fragment = lang == "php" or bool(file_path and str(file_path).lower().endswith((".php", ".phtml", ".inc")))
+        errors.extend(lint_markup(text, fragment=is_fragment))
 
     if "css" in active_packages:
         if lang == "css":

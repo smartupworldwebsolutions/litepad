@@ -127,3 +127,10 @@ def test_other_languages_unaffected(brain):
     assert check_errors('{"a": 1,}', "json", neural_brain=brain, file_path="a.json", editor_key=5)
     assert check_errors("a { color: red; }\n", "css", neural_brain=brain, file_path="a.css", editor_key=6) == []
     assert check_errors("function f() { return (1; }\n", "javascript", neural_brain=brain, file_path="a.js", editor_key=8)
+
+
+def test_php_template_fragment_has_no_unmatched_div_errors():
+    src = "</div><!-- .col-full -->\n</div><!-- #content -->\n<?php do_action('x'); ?>\n<footer id=\"c\">\n</footer>\n</div>\n"
+    from linter import check_errors
+    errs = check_errors(src, "php", file_path="footer.php")
+    assert not any("Unexpected closing" in m or "Unclosed" in m for _, m in errs)
