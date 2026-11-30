@@ -25,7 +25,7 @@ class SingleStrokeKeyEdit(QKeySequenceEdit):
 
     def __init__(self, seq_str="", parent=None):
         super().__init__(QKeySequence(seq_str), parent)
-        self.setMaximumSequenceLength(1)
+        self.setMaximumSequenceLength(2)  # two-step shortcuts like Ctrl+K, Ctrl+B
         self.setClearButtonEnabled(True)
 
 
@@ -48,14 +48,6 @@ class SingleStrokeKeyEdit(QKeySequenceEdit):
             event.accept()
             return
         super().keyPressEvent(event)
-        if key not in (
-            Qt.Key.Key_Control,
-            Qt.Key.Key_Shift,
-            Qt.Key.Key_Alt,
-            Qt.Key.Key_Meta,
-            Qt.Key.Key_unknown,
-        ):
-            self.clearFocus()
 
 
 class PreferencesDialog(QDialog):

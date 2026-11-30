@@ -37,6 +37,7 @@ from sidebar_widget import SidebarWidget
 from settings_dialog import PreferencesDialog
 from minimap import CodeMinimap
 from storage import atomic_write_json, user_data_dir
+import tag_match
 from git_gutter import compute_git_diff_markers
 from project_search import ProjectSearchPanel
 from image_editor import ImageEditorContainer, is_image_file
@@ -111,11 +112,11 @@ DEFAULT_HOTKEYS = {
     "open_folder": "Ctrl+Shift+O",
     "reopen_closed": "Ctrl+Shift+T",
     "save_file": "Ctrl+S",
-    "save_as": "Ctrl+Alt+S",
+    "save_as": "Ctrl+Shift+S",
     "close_tab": "Ctrl+W",
     "undo": "Ctrl+Z",
     "redo": "Ctrl+Shift+Z",
-    "duplicate_line": "Ctrl+Shift+D",
+    "duplicate_line": "Ctrl+D",
     "delete_line": "Ctrl+Shift+K",
     "move_line_up": "Ctrl+Shift+Up",
     "move_line_down": "Ctrl+Shift+Down",
@@ -126,14 +127,33 @@ DEFAULT_HOTKEYS = {
     "format_code": "Ctrl+Alt+F",
     "find_replace": "Ctrl+F",
     "find_in_files": "Ctrl+Shift+F",
-    "select_next": "Ctrl+D",
+    "select_next": "Ctrl+Shift+D",
     "neural_complete": "Ctrl+Space",
     "goto_anything": "Ctrl+P",
     "goto_symbol": "Ctrl+R",
     "goto_definition": "F12",
     "command_palette": "Ctrl+Shift+P",
-    "toggle_sidebar": "Ctrl+Shift+S",
-    "toggle_minimap": "Ctrl+M",
+    "toggle_sidebar": "Ctrl+K, Ctrl+B",
+    "toggle_minimap": "Ctrl+Alt+M",
+    "goto_line": "Ctrl+G",
+    "insert_line_after": "Ctrl+Return",
+    "insert_line_before": "Ctrl+Shift+Return",
+    "sort_lines": "F9",
+    "upper_case": "Ctrl+K, Ctrl+U",
+    "lower_case": "Ctrl+K, Ctrl+L",
+    "jump_bracket": "Ctrl+M",
+    "toggle_bookmark": "Ctrl+F2",
+    "next_bookmark": "F2",
+    "prev_bookmark": "Shift+F2",
+    "fold": "Ctrl+Shift+[",
+    "unfold": "Ctrl+Shift+]",
+    "unfold_all": "Ctrl+K, Ctrl+J",
+    "indent": "Ctrl+]",
+    "unindent": "Ctrl+[",
+    "find_next": "F3",
+    "find_prev": "Shift+F3",
+    "next_tab": "Ctrl+PgDown",
+    "prev_tab": "Ctrl+PgUp",
     "toggle_wrap": "Alt+Z",
     "toggle_fullscreen": "F11",
     "toggle_errors": "Ctrl+Shift+E",
@@ -315,7 +335,7 @@ class CodeEditor(QsciScintilla):
         self.setMarginsForegroundColor(gutter_fg)
 
         self.setMarginType(1, QsciScintilla.MarginType.SymbolMargin)
-        self.setMarginWidth(1, 5)
+        self.setMarginWidth(1, 10)
         self.markerDefine(QsciScintilla.MarkerSymbol.LeftRectangle, self.MARKER_GIT_ADDED)
         self.setMarkerBackgroundColor(QColor("#A6E22E"), self.MARKER_GIT_ADDED)
         self.setMarkerForegroundColor(QColor("#A6E22E"), self.MARKER_GIT_ADDED)
@@ -323,6 +343,10 @@ class CodeEditor(QsciScintilla):
         self.markerDefine(QsciScintilla.MarkerSymbol.LeftRectangle, self.MARKER_GIT_MODIFIED)
         self.setMarkerBackgroundColor(QColor("#66D9EF"), self.MARKER_GIT_MODIFIED)
         self.setMarkerForegroundColor(QColor("#66D9EF"), self.MARKER_GIT_MODIFIED)
+
+        self.markerDefine(QsciScintilla.MarkerSymbol.Circle, self.BOOKMARK_MARKER)
+        self.setMarkerBackgroundColor(QColor("#66D9EF"), self.BOOKMARK_MARKER)
+        self.setMarkerForegroundColor(QColor("#66D9EF"), self.BOOKMARK_MARKER)
 
         self.markerDefine(QsciScintilla.MarkerSymbol.Underline, self.MARKER_GIT_DELETED)
         self.setMarkerBackgroundColor(QColor("#F92672"), self.MARKER_GIT_DELETED)
@@ -332,7 +356,8 @@ class CodeEditor(QsciScintilla):
             1,
             (1 << self.MARKER_GIT_ADDED)
             | (1 << self.MARKER_GIT_MODIFIED)
-            | (1 << self.MARKER_GIT_DELETED),
+            | (1 << self.MARKER_GIT_DELETED)
+            | (1 << self.BOOKMARK_MARKER),
         )
 
         self.setFolding(QsciScintilla.FoldStyle.PlainFoldStyle, 2)
@@ -365,6 +390,7 @@ class CodeEditor(QsciScintilla):
         for ind in range(8):
             self.setIndicatorForegroundColor(QColor("#75715E"), ind)
             self.setIndicatorOutlineColor(QColor("#75715E"), ind)
+        self._init_highlight_indicators()
 
     def refresh_git_gutter(self):
         self.markerDeleteAll(self.MARKER_GIT_ADDED)
@@ -408,6 +434,12 @@ class CodeEditor(QsciScintilla):
             self.SendScintilla(2041, num, col)       # SCI_MARKERSETFORE
             self.SendScintilla(2042, num, col)       # SCI_MARKERSETBACK
         self.setMarginWidth(2, 14)
+        # collapsed block shows a boxed "..." badge (like Sublime); clicking it unfolds
+        self.SendScintilla(2722, 0, "\u2026".encode("utf-8"))   # SCI_SETDEFAULTFOLDDISPLAYTEXT
+        self.SendScintilla(2701, 2)                              # SCI_FOLDDISPLAYTEXTSETSTYLE = boxed
+        self.SendScintilla(2051, 39, 0x74DBE6)                   # STYLE_FOLDDISPLAYTEXT fore #E6DB74
+        self.SendScintilla(2052, 39, 0x323D3E)                   # back #3E3D32
+        self.SendScintilla(2663, 5)                              # SCI_SETAUTOMATICFOLD: show|change (clicks handled in _on_margin_click)
 
     def restyle(self):
         """Rebuild the colour lexer (after font-size changes) without touching the text."""
@@ -656,14 +688,392 @@ class CodeEditor(QsciScintilla):
         if pos != -1 and (pos, pos + len(sel_text)) not in existing:
             self.SendScintilla(SCI_ADDSELECTION, pos + len(sel_text), pos)
 
+    # ---- folding helpers (cut/copy/delete/duplicate must take the hidden lines too) ----
+    def fold_block_end(self, line):
+        """Last line hidden under `line` when it is a collapsed fold header, else `line`."""
+        lv = self.SendScintilla(2223, line)  # SCI_GETFOLDLEVEL
+        if (lv & 0x2000) and not self.SendScintilla(2230, line):  # HEADERFLAG, SCI_GETFOLDEXPANDED
+            return max(line, self.SendScintilla(2224, line, -1))  # SCI_GETLASTCHILD
+        return line
+
+    def _line_len(self, line):
+        return len(self.text(line).rstrip("\r\n"))
+
+    def expand_selection_over_folds(self, whole_line_if_empty=False):
+        """Grow the selection so collapsed blocks inside it are fully included.
+        Returns True when there is something selected afterwards."""
+        if not self.hasSelectedText():
+            if not whole_line_if_empty:
+                return False
+            line, _ = self.getCursorPosition()
+            end = self.fold_block_end(line)
+            if end + 1 < self.lines():
+                self.setSelection(line, 0, end + 1, 0)
+            else:
+                self.setSelection(line, 0, end, len(self.text(end)))
+            return True
+        l1, c1, l2, c2 = self.getSelection()
+        last = l2 - 1 if (c2 == 0 and l2 > l1) else l2
+        new_last = last
+        for ln in range(l1, last + 1):
+            if ln == last and last == l2 and c2 < self._line_len(ln):
+                continue  # selection stops in the middle of that line
+            new_last = max(new_last, self.fold_block_end(ln))
+        if new_last > last:
+            if c2 == 0 and l2 > l1 and new_last + 1 < self.lines():
+                self.setSelection(l1, c1, new_last + 1, 0)
+            else:
+                self.setSelection(l1, c1, new_last, self._line_len(new_last))
+        return True
+
+    def cut(self):
+        self.expand_selection_over_folds(whole_line_if_empty=True)
+        super().cut()
+
+    def copy(self):
+        if self.hasSelectedText():
+            self.expand_selection_over_folds()
+            super().copy()
+        else:
+            line, col = self.getCursorPosition()
+            self.expand_selection_over_folds(whole_line_if_empty=True)
+            super().copy()
+            self.setCursorPosition(line, col)
+
+    # ---- typing helpers ----
+    PAIRS = {"(": ")", "[": "]", "{": "}", '"': '"', "'": "'", "`": "`"}
+
+    def _single_caret(self):
+        return self.SendScintilla(SCI_GETSELECTIONS) <= 1
+
+    def _indent_unit(self):
+        return "\t" if self.indentationsUseTabs() else " " * max(1, self.tabWidth())
+
+    def _handle_pair_typing(self, event):
+        txt = event.text()
+        if len(txt) != 1 or not self._single_caret():
+            return False
+        if event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier):
+            return False
+        line, col = self.getCursorPosition()
+        line_txt = self.text(line)
+        before, after = line_txt[:col], line_txt[col:].rstrip("\r\n")
+        nxt = after[:1]
+        prev = before[-1:]
+        if self.hasSelectedText() and txt in self.PAIRS:
+            sel = self.selectedText()
+            self.beginUndoAction()
+            self.replaceSelectedText(txt + sel + self.PAIRS[txt])
+            self.endUndoAction()
+            return True
+        if txt in (")", "]", "}", '"', "'", "`") and nxt == txt and not self.hasSelectedText():
+            self.setCursorPosition(line, col + 1)
+            return True
+        if txt in self.PAIRS and not self.hasSelectedText():
+            if txt in ('"', "'", "`"):
+                if prev.isalnum() or prev == "\\" or (nxt and nxt.isalnum()):
+                    return False
+            elif nxt and nxt.isalnum():
+                return False
+            self.beginUndoAction()
+            self.insert(txt + self.PAIRS[txt])
+            self.setCursorPosition(line, col + 1)
+            self.endUndoAction()
+            return True
+        if txt == "/" and prev == "<" and self.current_lang in ("html", "php", "xml"):
+            data = self.text().encode("utf-8")
+            pos = self.SendScintilla(2008)  # SCI_GETCURRENTPOS
+            name = tag_match.unclosed_before(data, pos - 1)
+            if name:
+                self.beginUndoAction()
+                self.insert("/" + name + ">")
+                self.setCursorPosition(line, col + len(name) + 2)
+                self.endUndoAction()
+                return True
+        return False
+
+    def _handle_backspace_pair(self):
+        if self.hasSelectedText() or not self._single_caret():
+            return False
+        line, col = self.getCursorPosition()
+        t = self.text(line)
+        if 0 < col < len(t) and t[col - 1] in self.PAIRS and self.PAIRS[t[col - 1]] == t[col]:
+            self.beginUndoAction()
+            self.setSelection(line, col - 1, line, col + 1)
+            self.removeSelectedText()
+            self.endUndoAction()
+            return True
+        return False
+
+    def _handle_enter(self):
+        if not self._single_caret():
+            return False
+        self.beginUndoAction()
+        if self.hasSelectedText():
+            self.removeSelectedText()
+        line, col = self.getCursorPosition()
+        t = self.text(line).rstrip("\r\n")
+        before, after = t[:col], t[col:]
+        indent = before[: len(before) - len(before.lstrip(" \t"))]
+        unit = self._indent_unit()
+        stripped = before.rstrip()
+        opens = stripped.endswith(("{", "(", "["))
+        if self.current_lang in ("python", "yaml") and stripped.endswith(":"):
+            opens = True
+        a = after.lstrip()
+        closes = a[:1] in ("}", ")", "]")
+        tagpair = stripped.endswith(">") and a.startswith("</") and self.current_lang in ("html", "php", "xml")
+        if (opens and closes) or tagpair:
+            self.insert("\n" + indent + unit + "\n" + indent)
+            self.setCursorPosition(line + 1, len(indent + unit))
+        else:
+            new_indent = indent + (unit if opens else "")
+            self.insert("\n" + new_indent)
+            self.setCursorPosition(line + 1, len(new_indent))
+        self.endUndoAction()
+        return True
+
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Backtab or (
-            event.key() == Qt.Key.Key_Tab and (event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
-        ):
+        key = event.key()
+        mods = event.modifiers()
+        ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+        if key == Qt.Key.Key_Backtab or (key == Qt.Key.Key_Tab and shift):
             if self.try_expand_snippet():
                 event.accept()
                 return
+        if ctrl and not alt and not shift and key in (Qt.Key.Key_X, Qt.Key.Key_C):
+            (self.cut if key == Qt.Key.Key_X else self.copy)()
+            event.accept()
+            return
+        if not ctrl and not alt and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not self.isListActive():
+            if self._handle_enter():
+                event.accept()
+                return
+        if not ctrl and not alt and key == Qt.Key.Key_Backspace and self._handle_backspace_pair():
+            event.accept()
+            return
+        if event.text() and not ctrl and not alt:
+            if self._handle_pair_typing(event):
+                event.accept()
+                return
         super().keyPressEvent(event)
+
+    def wheelEvent(self, event):
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            win = self.window()
+            if hasattr(win, "change_font_size"):
+                win.change_font_size(1 if event.angleDelta().y() > 0 else -1)
+                event.accept()
+                return
+        super().wheelEvent(event)
+
+    # ---- line / text commands ----
+    def insert_line(self, after=True):
+        line, _ = self.getCursorPosition()
+        t = self.text(line).rstrip("\r\n")
+        indent = t[: len(t) - len(t.lstrip(" \t"))]
+        self.beginUndoAction()
+        if after:
+            end = self.fold_block_end(line)
+            self.setCursorPosition(end, self._line_len(end))
+            self.insert("\n" + indent)
+            self.setCursorPosition(end + 1, len(indent))
+        else:
+            self.insertAt(indent + "\n", line, 0)
+            self.setCursorPosition(line, len(indent))
+        self.endUndoAction()
+
+    def indent_lines(self, more=True):
+        if self.hasSelectedText():
+            l1, _, l2, c2 = self.getSelection()
+            if c2 == 0 and l2 > l1:
+                l2 -= 1
+        else:
+            l1 = l2 = self.getCursorPosition()[0]
+        unit = self._indent_unit()
+        self.beginUndoAction()
+        for ln in range(l1, l2 + 1):
+            t = self.text(ln)
+            if more:
+                if t.strip():
+                    self.insertAt(unit, ln, 0)
+            elif t.startswith("\t"):
+                self.setSelection(ln, 0, ln, 1)
+                self.removeSelectedText()
+            else:
+                n = min(len(unit), len(t) - len(t.lstrip(" ")))
+                if n:
+                    self.setSelection(ln, 0, ln, n)
+                    self.removeSelectedText()
+        if l2 > l1 or self.hasSelectedText():
+            self.setSelection(l1, 0, l2, self._line_len(l2))  # keep the block selected for repeats
+        self.endUndoAction()
+
+    def sort_lines(self):
+        if self.hasSelectedText():
+            l1, _, l2, c2 = self.getSelection()
+            if c2 == 0 and l2 > l1:
+                l2 -= 1
+        else:
+            l1, l2 = 0, self.lines() - 1
+            while l2 > l1 and not self.text(l2).strip():
+                l2 -= 1  # keep the trailing blank line where it is
+        lines = [self.text(i).rstrip("\r\n") for i in range(l1, l2 + 1)]
+        ordered = sorted(lines, key=lambda x: x.lower())
+        if ordered == lines:
+            ordered = sorted(lines, key=lambda x: x.lower(), reverse=True)
+        self.beginUndoAction()
+        self.setSelection(l1, 0, l2, self._line_len(l2))
+        self.replaceSelectedText("\n".join(ordered))
+        self.endUndoAction()
+
+    def change_case(self, upper=True):
+        if not self.hasSelectedText():
+            line, col = self.getCursorPosition()
+            word = self.wordAtLineIndex(line, col)
+            if not word:
+                return
+            t = self.text(line)
+            start = t.rfind(word, 0, col + 1)
+            if start == -1:
+                return
+            self.setSelection(line, start, line, start + len(word))
+        sel = self.selectedText()
+        self.replaceSelectedText(sel.upper() if upper else sel.lower())
+
+    def jump_to_matching_bracket(self):
+        pos = self.SendScintilla(2008)
+        for p in (pos, pos - 1):
+            if p >= 0:
+                m = self.SendScintilla(2353, p, 0)  # SCI_BRACEMATCH
+                if m >= 0:
+                    self.SendScintilla(2025, m)  # SCI_GOTOPOS
+                    return True
+        return False
+
+    BOOKMARK_MARKER = 4
+
+    def toggle_bookmark(self):
+        line, _ = self.getCursorPosition()
+        if self.markersAtLine(line) & (1 << self.BOOKMARK_MARKER):
+            self.markerDelete(line, self.BOOKMARK_MARKER)
+        else:
+            self.markerAdd(line, self.BOOKMARK_MARKER)
+
+    def goto_bookmark(self, forward=True):
+        line, _ = self.getCursorPosition()
+        mask_ = 1 << self.BOOKMARK_MARKER
+        target = self.markerFindNext(line + 1, mask_) if forward else self.markerFindPrevious(line - 1, mask_)
+        if target < 0:
+            target = self.markerFindNext(0, mask_) if forward else self.markerFindPrevious(self.lines() - 1, mask_)
+        if target >= 0:
+            self.setCursorPosition(target, 0)
+            self.ensureLineVisible(target)
+
+    def goto_line_dialog(self):
+        from PyQt6.QtWidgets import QInputDialog
+        cur, _ = self.getCursorPosition()
+        n, ok = QInputDialog.getInt(self, "Goto Line", f"Line (1-{self.lines()}):", cur + 1, 1, max(1, self.lines()))
+        if ok:
+            self.setCursorPosition(n - 1, 0)
+            self.ensureLineVisible(n - 1)
+            self.setFocus()
+
+    def fold_current(self, expand):
+        line, _ = self.getCursorPosition()
+        # climb to the header that owns this line
+        while line > 0 and not (self.SendScintilla(2223, line) & 0x2000):
+            line -= 1
+        if bool(self.SendScintilla(2230, line)) != expand:
+            self.toggle_fold_line(line)
+
+    def _fold_margin_hit(self, x):
+        start = self.marginWidth(0) + self.marginWidth(1)
+        return start <= x < start + self.marginWidth(2)
+
+    def mousePressEvent(self, ev):
+        # fold-arrow click: collapse with the "..." badge (QScintilla's own click has no badge text)
+        if ev.button() == Qt.MouseButton.LeftButton and self._fold_margin_hit(int(ev.position().x())):
+            y = int(ev.position().y())
+            pos = self.SendScintilla(2022, 0, y)  # SCI_POSITIONFROMPOINT(x=0,y)
+            if pos >= 0:
+                line = self.SendScintilla(2166, pos)  # SCI_LINEFROMPOSITION
+                if self.SendScintilla(2223, line) & 0x2000:  # SC_FOLDLEVELHEADERFLAG
+                    self.toggle_fold_line(line)
+                    ev.accept()
+                    return
+        super().mousePressEvent(ev)
+
+    FOLD_BADGE = "\u2026".encode("utf-8")
+
+    def toggle_fold_line(self, line):
+        """Fold/unfold one block; folding also sets the yellow "..." badge text."""
+        if self.SendScintilla(2230, line):          # expanded -> collapse with badge
+            self.SendScintilla(2700, line, self.FOLD_BADGE)   # SCI_TOGGLEFOLDSHOWTEXT
+        else:
+            self.SendScintilla(2231, line)          # SCI_TOGGLEFOLD (expand)
+
+    def unfold_all(self):
+        self.SendScintilla(2662, 1)  # SCI_FOLDALL, SC_FOLDACTION_EXPAND
+
+    # ---- highlights: matching tag + other copies of the selected word ----
+    TAG_INDICATOR = 9
+    WORD_INDICATOR = 10
+
+    def _init_highlight_indicators(self):
+        for ind, style, color, alpha in ((self.TAG_INDICATOR, 1, 0xF8F8F2, 255), (self.WORD_INDICATOR, 7, 0x74E6E6, 200)):
+            self.SendScintilla(2080, ind, style)       # SCI_INDICSETSTYLE (1=UNDERLINE, 7=ROUNDBOX)
+            self.SendScintilla(2082, ind, color)       # SCI_INDICSETFORE
+            self.SendScintilla(2523, ind, alpha if ind == self.TAG_INDICATOR else 70)   # SETALPHA
+            self.SendScintilla(2558, ind, 70)          # SCI_INDICSETOUTLINEALPHA
+        self.cursorPositionChanged.connect(self._schedule_highlights)
+        self.selectionChanged.connect(self._schedule_highlights)
+        self._hl_timer = QTimer(self)
+        self._hl_timer.setSingleShot(True)
+        self._hl_timer.setInterval(120)
+        self._hl_timer.timeout.connect(self.update_highlights)
+
+    def _schedule_highlights(self, *a):
+        self._hl_timer.start()
+
+    def _clear_indicator(self, ind):
+        n = self.SendScintilla(2006)  # SCI_GETLENGTH
+        self.SendScintilla(2500, ind)  # SCI_SETINDICATORCURRENT
+        self.SendScintilla(2505, 0, n)  # SCI_INDICATORCLEARRANGE
+
+    def _fill(self, ind, start, end):
+        self.SendScintilla(2500, ind)
+        self.SendScintilla(2504, start, end - start)  # SCI_INDICATORFILLRANGE
+
+    def update_highlights(self):
+        self._clear_indicator(self.TAG_INDICATOR)
+        self._clear_indicator(self.WORD_INDICATOR)
+        length = self.SendScintilla(2006)
+        if length > 400000 or length == 0:
+            return
+        data = None
+        if self.current_lang in ("html", "php", "xml") and not self.hasSelectedText():
+            data = self.text().encode("utf-8")
+            try:
+                pair = tag_match.find_tag_pair(data, self.SendScintilla(2008))
+            except Exception:
+                pair = None
+            if pair:
+                for a, b in pair:
+                    self._fill(self.TAG_INDICATOR, a, b)
+        if self.hasSelectedText():
+            sel = self.selectedText()
+            if 2 <= len(sel) <= 60 and "\n" not in sel and sel.strip() == sel and sel.strip():
+                if data is None:
+                    data = self.text().encode("utf-8")
+                needle = sel.encode("utf-8")
+                pos, count = data.find(needle), 0
+                while pos != -1 and count < 500:
+                    self._fill(self.WORD_INDICATOR, pos, pos + len(needle))
+                    pos = data.find(needle, pos + len(needle))
+                    count += 1
 
     def try_expand_snippet(self):
         line, col = self.getCursorPosition()
@@ -1099,6 +1509,16 @@ class LitePadApp(QMainWindow):
         else:
             ed.setMarginWidth(0, 0)
 
+    # defaults changed on 2026-12-01 (Sublime keymap): a saved file still holding the old default
+    # for these keys is upgraded; anything the user changed on purpose is left alone.
+    CHANGED_DEFAULTS = {
+        "save_as": "Ctrl+Alt+S",
+        "duplicate_line": "Ctrl+Shift+D",
+        "select_next": "Ctrl+D",
+        "toggle_sidebar": "Ctrl+Shift+S",
+        "toggle_minimap": "Ctrl+M",
+    }
+
     def load_hotkeys(self):
         if os.path.isfile(KEYBINDINGS_FILE):
             try:
@@ -1106,6 +1526,9 @@ class LitePadApp(QMainWindow):
                     data = json.load(f)
                     merged = dict(DEFAULT_HOTKEYS)
                     merged.update(data)
+                    for k, old in self.CHANGED_DEFAULTS.items():
+                        if data.get(k) == old:
+                            merged[k] = DEFAULT_HOTKEYS[k]
                     return merged
             except Exception:
                 pass
@@ -1215,6 +1638,8 @@ class LitePadApp(QMainWindow):
         tw = QTabWidget()
         tw.setTabsClosable(True)
         tw.setMovable(True)
+        tw.tabBar().setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        tw.tabBar().customContextMenuRequested.connect(lambda pos, g=tw: self._tab_menu(g, pos))
         tw.tabCloseRequested.connect(lambda idx, g=tw: self.close_tab_in_group(g, idx))
         tw.currentChanged.connect(lambda idx, g=tw: self._set_active_group(g))
         self.tab_groups.append(tw)
@@ -1478,6 +1903,15 @@ class LitePadApp(QMainWindow):
         self._add_action(edit_menu, "select_line", "Expand Selection to Line", lambda: self.current_editor() and self.current_editor().select_current_line())
         self._add_action(edit_menu, "join_lines", "Join Lines", lambda: self.current_editor() and self.current_editor().join_lines())
         edit_menu.addSeparator()
+        E = lambda fn: (lambda: self.current_editor() and fn(self.current_editor()))
+        self._add_action(edit_menu, "insert_line_after", "Insert Line After", E(lambda e: e.insert_line(True)))
+        self._add_action(edit_menu, "insert_line_before", "Insert Line Before", E(lambda e: e.insert_line(False)))
+        self._add_action(edit_menu, "indent", "Indent", E(lambda e: e.indent_lines(True)))
+        self._add_action(edit_menu, "unindent", "Unindent", E(lambda e: e.indent_lines(False)))
+        self._add_action(edit_menu, "sort_lines", "Sort Lines", E(lambda e: e.sort_lines()))
+        self._add_action(edit_menu, "upper_case", "Convert to Upper Case", E(lambda e: e.change_case(True)))
+        self._add_action(edit_menu, "lower_case", "Convert to Lower Case", E(lambda e: e.change_case(False)))
+        edit_menu.addSeparator()
         self._add_action(edit_menu, "toggle_comment", "Toggle Comment", lambda: self.current_editor() and self.current_editor().toggle_comment())
         self._add_action(edit_menu, "toggle_block_comment", "Toggle Block Comment", lambda: self.current_editor() and self.current_editor().toggle_block_comment())
         self._add_action(edit_menu, "format_code", "Format Code", self.format_current)
@@ -1488,6 +1922,8 @@ class LitePadApp(QMainWindow):
         find_menu = mb.addMenu("Find")
         self._add_action(find_menu, "find_replace", "Find & Replace...", self.toggle_find_bar)
         self._add_action(find_menu, "find_in_files", "Find in Files...", self.open_find_in_files)
+        self._add_action(find_menu, "find_next", "Find Next", self.find_next)
+        self._add_action(find_menu, "find_prev", "Find Previous", self.find_prev)
 
         view_menu = mb.addMenu("View")
         self._add_action(view_menu, "toggle_sidebar", "Toggle Sidebar", self.toggle_sidebar)
@@ -1508,6 +1944,24 @@ class LitePadApp(QMainWindow):
         self._add_action(goto_menu, "goto_anything", "Goto Anything...", self.open_goto_anything)
         self._add_action(goto_menu, "goto_symbol", "Goto Symbol...", self.open_goto_symbol)
         self._add_action(goto_menu, "goto_definition", "Goto Definition", self.goto_definition)
+        self._add_action(goto_menu, "goto_line", "Goto Line...", E(lambda e: e.goto_line_dialog()))
+        self._add_action(goto_menu, "jump_bracket", "Jump to Matching Bracket", E(lambda e: e.jump_to_matching_bracket()))
+        goto_menu.addSeparator()
+        self._add_action(goto_menu, "toggle_bookmark", "Toggle Bookmark", E(lambda e: e.toggle_bookmark()))
+        self._add_action(goto_menu, "next_bookmark", "Next Bookmark", E(lambda e: e.goto_bookmark(True)))
+        self._add_action(goto_menu, "prev_bookmark", "Previous Bookmark", E(lambda e: e.goto_bookmark(False)))
+        goto_menu.addSeparator()
+        self._add_action(goto_menu, "fold", "Fold", E(lambda e: e.fold_current(False)))
+        self._add_action(goto_menu, "unfold", "Unfold", E(lambda e: e.fold_current(True)))
+        self._add_action(goto_menu, "unfold_all", "Unfold All", E(lambda e: e.unfold_all()))
+        goto_menu.addSeparator()
+        self._add_action(goto_menu, "next_tab", "Next Tab", lambda: self.cycle_tab(1))
+        self._add_action(goto_menu, "prev_tab", "Previous Tab", lambda: self.cycle_tab(-1))
+        for n in range(1, 10):
+            a = QAction(f"Tab {n}", self)
+            a.setShortcut(QKeySequence(f"Alt+{n}"))
+            a.triggered.connect(lambda _=False, i=n - 1: self.select_tab_index(i))
+            self.addAction(a)
         self._add_action(goto_menu, "command_palette", "Command Palette...", self.open_command_palette)
 
         tools_menu = mb.addMenu("Tools")
@@ -1753,6 +2207,49 @@ class LitePadApp(QMainWindow):
             anim.finished.connect(self.sidebar.hide)
         self._sidebar_anim = anim
         anim.start()
+
+    def cycle_tab(self, step):
+        g = self.active_group if self.active_group is not None else self.tab_groups[0]
+        n = g.count()
+        if n:
+            g.setCurrentIndex((g.currentIndex() + step) % n)
+
+    def select_tab_index(self, i):
+        g = self.active_group if self.active_group is not None else self.tab_groups[0]
+        if 0 <= i < g.count():
+            g.setCurrentIndex(i)
+
+    def _tab_menu(self, group, pos):
+        bar = group.tabBar()
+        idx = bar.tabAt(pos)
+        if idx < 0:
+            return
+        c = group.widget(idx)
+        fp = c.file_path if isinstance(c, ImageEditorContainer) else getattr(getattr(c, "editor", None), "file_path", None)
+        m = QMenu(self)
+        a_close = m.addAction("Close")
+        a_others = m.addAction("Close Others")
+        a_right = m.addAction("Close to the Right")
+        m.addSeparator()
+        a_copy = m.addAction("Copy File Path")
+        a_reveal = m.addAction("Reveal in Explorer")
+        a_copy.setEnabled(bool(fp))
+        a_reveal.setEnabled(bool(fp))
+        chosen = m.exec(bar.mapToGlobal(pos))
+        if chosen == a_close:
+            self.close_tab_in_group(group, idx)
+        elif chosen == a_others:
+            for i in range(group.count() - 1, -1, -1):
+                if i != idx:
+                    self.close_tab_in_group(group, i)
+        elif chosen == a_right:
+            for i in range(group.count() - 1, idx, -1):
+                self.close_tab_in_group(group, i)
+        elif chosen == a_copy and fp:
+            QApplication.clipboard().setText(fp)
+        elif chosen == a_reveal and fp and sys.platform == "win32":
+            import subprocess
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(fp)])
 
     def change_font_size(self, delta):
         size = max(6, min(36, int(self.settings.get("font_size", 10)) + delta))

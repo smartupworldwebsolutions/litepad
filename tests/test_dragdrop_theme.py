@@ -248,3 +248,134 @@ def test_phase1_visual_settings(app):
     app.change_font_size(-2)
     assert ed.SendScintilla(2189) == 1  # SCI_GETCARETWIDTH
     assert "font_decrease" in app.actions_map
+
+
+# ---- basic editing round ----
+from PyQt6.QtTest import QTest  # noqa: E402
+from PyQt6.QtGui import QKeySequence  # noqa: E402
+
+
+def _ed(app, text="", lang="plain"):
+    ed = app.current_editor()
+    ed.setText(text)
+    ed.set_language_manual(lang)
+    ed.setCursorPosition(0, 0)
+    ed.setFocus()
+    return ed
+
+
+def test_ctrl_d_duplicates_line_and_chords_exist(app):
+    assert app.actions_map["duplicate_line"].shortcut() == QKeySequence("Ctrl+D")
+    assert app.actions_map["select_next"].shortcut() == QKeySequence("Ctrl+Shift+D")
+    assert app.actions_map["toggle_sidebar"].shortcut() == QKeySequence("Ctrl+K, Ctrl+B")
+    assert app.actions_map["save_as"].shortcut() == QKeySequence("Ctrl+Shift+S")
+    ed = _ed(app, "one\ntwo\n")
+    ed.duplicate_line()
+    assert ed.text().startswith("one\none\ntwo")
+
+
+def test_old_saved_hotkeys_are_migrated(app, tmp_path, monkeypatch):
+    f = tmp_path / "kb.json"
+    f.write_text('{"duplicate_line": "Ctrl+Shift+D", "save_file": "Ctrl+Alt+Q"}', encoding="utf-8")
+    monkeypatch.setattr(litepad, "KEYBINDINGS_FILE", str(f))
+    hk = app.load_hotkeys()
+    assert hk["duplicate_line"] == "Ctrl+D" and hk["save_file"] == "Ctrl+Alt+Q"
+
+
+def test_auto_close_and_overtype(app):
+    ed = _ed(app)
+    QTest.keyClicks(ed, "foo(")
+    assert ed.text() == "foo()"
+    QTest.keyClicks(ed, ")")
+    assert ed.text() == "foo()" and ed.getCursorPosition() == (0, 5)
+    ed = _ed(app)
+    QTest.keyClicks(ed, '"a')
+    assert ed.text() == '"a"'
+    ed = _ed(app, "don")
+    ed.setCursorPosition(0, 3)
+    QTest.keyClicks(ed, "'t")
+    assert ed.text() == "don't"
+
+
+def test_backspace_deletes_pair_and_wrap_selection(app):
+    ed = _ed(app)
+    QTest.keyClicks(ed, "[")
+    assert ed.text() == "[]"
+    QTest.keyClick(ed, Qt.Key.Key_Backspace)
+    assert ed.text() == ""
+    ed = _ed(app, "word")
+    ed.setSelection(0, 0, 0, 4)
+    QTest.keyClicks(ed, "(")
+    assert ed.text() == "(word)"
+
+
+def test_enter_indents_after_brace_and_between_braces(app):
+    ed = _ed(app, "if (a) {", "php")
+    ed.setCursorPosition(0, 8)
+    QTest.keyClick(ed, Qt.Key.Key_Return)
+    assert ed.text() == "if (a) {\n    "
+    ed = _ed(app, "{}", "php")
+    ed.setCursorPosition(0, 1)
+    QTest.keyClick(ed, Qt.Key.Key_Return)
+    assert ed.text() == "{\n    \n}" and ed.getCursorPosition() == (1, 4)
+
+
+def test_html_close_tag_on_slash(app):
+    ed = _ed(app, "<div><span>hi", "html")
+    ed.setCursorPosition(0, 13)
+    QTest.keyClicks(ed, "</")
+    assert ed.text() == "<div><span>hi</span>"
+
+
+def test_matching_tag_is_highlighted(app):
+    ed = _ed(app, "<footer id='a'>\n<?php if ($x < 2) {} ?>\n</footer>", "html")
+    ed.setCursorPosition(0, 3)
+    ed.update_highlights()
+    # indicator 9 must cover both "footer" names
+    assert ed.SendScintilla(2506, 1) & (1 << ed.TAG_INDICATOR)  # SCI_INDICATORALLONFOR
+    last = ed.text().encode().rindex(b"footer")
+    assert ed.SendScintilla(2506, last) & (1 << ed.TAG_INDICATOR)
+
+
+def test_selected_word_highlights_other_copies(app):
+    ed = _ed(app, "alpha beta alpha")
+    ed.setSelection(0, 0, 0, 5)
+    ed.update_highlights()
+    assert ed.SendScintilla(2506, 11) & (1 << ed.WORD_INDICATOR)
+
+
+def test_cut_of_folded_line_takes_hidden_lines(app):
+    ed = _ed(app, "<div>\n<p>\nx\n</p>\n</div>\nafter\n", "html")
+    ed.SendScintilla(ed.SCI_COLOURISE, 0, -1)
+    ed.SendScintilla(2231, 0)  # SCI_TOGGLEFOLD: collapse the <div> block
+    assert not ed.SendScintilla(2230, 0)
+    ed.setCursorPosition(0, 0)
+    ed.cut()
+    assert ed.text() == "after\n"
+    assert QApplication.clipboard().text().replace("\r\n", "\n") == "<div>\n<p>\nx\n</p>\n</div>\n"
+
+
+def test_misc_line_commands(app):
+    ed = _ed(app, "b\na\nc\n")
+    ed.sort_lines()
+    assert ed.text().startswith("a\nb\nc")
+    ed = _ed(app, "    x", "php")
+    ed.setCursorPosition(0, 5)
+    ed.insert_line(True)
+    assert ed.text() == "    x\n    "
+    ed = _ed(app, "abc")
+    ed.setSelection(0, 0, 0, 3)
+    ed.change_case(True)
+    assert ed.text() == "ABC"
+    ed = _ed(app, "a\nb")
+    ed.setSelection(0, 0, 1, 1)
+    ed.indent_lines(True)
+    assert ed.text() == "    a\n    b"
+    ed.indent_lines(False)
+    assert ed.text() == "a\nb"
+    ed = _ed(app, "x\ny\nz")
+    ed.setCursorPosition(1, 0)
+    ed.toggle_bookmark()
+    ed.setCursorPosition(0, 0)
+    ed.goto_bookmark(True)
+    assert ed.getCursorPosition()[0] == 1

@@ -45,3 +45,5 @@ Entry: `if __name__ == "__main__"` creates `QApplication`, shows window.
 - **File changed on disk:** `applicationStateChanged` -> `_check_external_changes()` compares `ed._disk_mtime`; unmodified tabs reload silently, modified tabs ask first.
 - **Find bar:** Match case / Whole word / Regex checkboxes, Find Prev (Shift+Enter), Esc closes. `replace_all` uses Python `re` and `CodeEditor.replace_whole_text` (keeps undo).
 - `close_tab_in_group` now calls `container.deleteLater()` (old open bug 6).
+
+- 2026-12-01: DEFAULT_HOTKEYS now follow Sublime defaults (chords supported); CHANGED_DEFAULTS migrates old saved keys; SingleStrokeKeyEdit records 2-step chords.
