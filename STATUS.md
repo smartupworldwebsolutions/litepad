@@ -1,6 +1,6 @@
 # LitePad — Project Status
 
-Last updated: 2026-11-28 (base b09ea1a plus the minimap-sync / storage / hover-popup commit)
+Last updated: 2026-12-01 (full audit: drag and drop, HTML colours, file safety, find/replace, image editor)
 
 ## What exists (working per code; GUI runs only on owner's PC. Minimap and sidebar logic were also tested headless on 2026-11-28)
 - ~7,200 lines of Python in 16 files. PyQt6 + QScintilla editor.
@@ -32,7 +32,8 @@ Last updated: 2026-11-28 (base b09ea1a plus the minimap-sync / storage / hover-p
 5. FIXED 2026-11-28: minimap ticks of non-active panes/tabs now refresh (was: stale until tab switch).
 5b. Split layout and the pane of each file are NOT saved in the session (restart = one pane, all files in pane 1). Decide whether to persist.
 5c. FIX 2026-11-28 (owner reported no popup on `have_posts`): index no longer stops at 12,000 files (symbol scan limit 40,000 code files; `uploads`/`cache` skipped). Needs owner re-test on the WordPress tree. FIXED 2026-11-28 (owner saw a few seconds freeze when removing a sidebar project): indexing now runs on a background thread (`IndexWorker`), stale results are dropped, brain training runs 4 files per 30 ms tick. Needs owner re-test.
-6. `close_tab_in_group` removes the tab but does not call `deleteLater()` on the container (possible slow memory growth over many open/close cycles; low priority).
+6. FIXED 2026-12-01: `close_tab_in_group` now calls `deleteLater()`.
+8. Not fixed (limits): CSS inside `<style>` and custom elements are not coloured by the HTML lexer; animated GIFs flatten to the first frame; split layout is not saved in the session; GUI was only tested headless (offscreen), drag from Explorer needs a real-PC check.
 7. Plugins load only from the bundled `Packages/`; Store build is read-only so users cannot add plugins yet.
 
 ## Store account status
@@ -53,6 +54,7 @@ Last updated: 2026-11-28 (base b09ea1a plus the minimap-sync / storage / hover-p
 4. MSIX package + WACK test + Partner Center submission.
 
 ## Changelog (newest first, one line each)
+- 2026-12-01: AUDIT. Drag and drop (files/folders from Explorer, files from sidebar); HTML5 tags coloured like Sublime (footer/section/nav no longer all red); prompt before closing with unsaved tabs (was silent data loss); reload on external file change; UTF-16 + binary-file guard + atomic save; Find/Replace with case/word/regex/prev; Replace All and Format keep undo; Preferences font size now survives lexer rebuild; CSS comment fix; image editor: brightness/contrast, blur, fit to window, safe JPEG/WebP save. 72 tests (was 57).
 - 2026-11-28 (1fb2c49): Cloud build green; WACK on a test-signed copy: OVERALL PASS (only the OPTIONAL 'Blocked executables' test fails: process-launch API references inside Python/Qt DLLs, normal for Python apps, cannot block certification). Fixed the DPI warning with `tools/litepad.manifest` (PerMonitorV2). Store file: Release `latest` > `LitePad-Store.msix` (unsigned, 44 MB) at github.com/smartupworldwebsolutions/litepad/releases/tag/latest.
 - 2026-11-28: Owner ran `python tools\build_msix.py` on pain: SUCCESS (`installer_output\LitePad-1.0.0.0.msix`, 264 files; 2 harmless PRI249 warnings). Added GitHub workflow `.github/workflows/build-windows.yml` (tests, build, smoke test, WACK on a test-signed copy, fixed `latest` release); first run pending.
 - 2026-11-28: `tools/build_msix.py` (PyInstaller + manifest + makepri + makeappx), plain-name tile images added to `store/Assets` (57 files), `tests/test_msix_manifest.py` (51 tests). Not yet run on Windows.

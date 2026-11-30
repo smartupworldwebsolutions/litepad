@@ -1,6 +1,5 @@
 import math
 import os
-from collections import deque
 from PyQt6.QtCore import Qt, QEvent, QPoint, QPointF, QRect, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QBrush,
@@ -118,6 +117,36 @@ class ResizeDialog(QDialog):
             self.spin_h.setValue(max(1, min(16000, base_h)))
         self._last_pct = pct
         self._updating = False
+
+
+class AdjustDialog(QDialog):
+    """Brightness / contrast sliders (-100..100)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Brightness / Contrast")
+        self.setMinimumWidth(320)
+        form = QFormLayout(self)
+        self.bright = QSlider(Qt.Orientation.Horizontal)
+        self.contrast = QSlider(Qt.Orientation.Horizontal)
+        for sl in (self.bright, self.contrast):
+            sl.setRange(-100, 100)
+            sl.setValue(0)
+        self.b_lbl = QLabel("0")
+        self.c_lbl = QLabel("0")
+        self.bright.valueChanged.connect(lambda v: self.b_lbl.setText(str(v)))
+        self.contrast.valueChanged.connect(lambda v: self.c_lbl.setText(str(v)))
+        r1 = QHBoxLayout(); r1.addWidget(self.bright, 1); r1.addWidget(self.b_lbl)
+        r2 = QHBoxLayout(); r2.addWidget(self.contrast, 1); r2.addWidget(self.c_lbl)
+        form.addRow("Brightness", r1)
+        form.addRow("Contrast", r2)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        form.addRow(btns)
+
+    def values(self):
+        return self.bright.value(), self.contrast.value()
 
 
 class PaintCanvas(QWidget):
@@ -309,7 +338,7 @@ class PaintCanvas(QWidget):
         self._mark_modified(True)
 
     def set_zoom(self, factor):
-        self.zoom = max(0.2, min(8.0, factor))
+        self.zoom = max(0.05, min(16.0, factor))
         self._sync_size()
 
     def wheelEvent(self, event):
@@ -391,6 +420,55 @@ class PaintCanvas(QWidget):
         self.layers[self.active_layer_idx]["image"] = inv
         self.composite_layers()
         self._mark_modified(True)
+
+    def _apply_lut(self, lut_rgb):
+        """Apply a 256-entry lookup table to R,G,B of the active layer (alpha untouched, fast)."""
+        self.cancel_transform()
+        self._push_undo()
+        tgt = self._active_target_image().convertToFormat(QImage.Format.Format_ARGB32)
+        n = tgt.sizeInBytes()
+        buf = bytearray(tgt.constBits().asstring(n))
+        table = bytes(lut_rgb)
+        for ch in range(3):  # BGRA byte order: 0=B 1=G 2=R
+            buf[ch::4] = bytes(buf[ch::4]).translate(table)
+        out = QImage(bytes(buf), tgt.width(), tgt.height(), tgt.bytesPerLine(), QImage.Format.Format_ARGB32).copy()
+        self.layers[self.active_layer_idx]["image"] = out
+        self.composite_layers()
+        self._mark_modified(True)
+
+    def adjust_brightness_contrast(self, brightness=0, contrast=0):
+        """brightness / contrast in -100..100."""
+        c = max(-100, min(100, contrast))
+        b = max(-100, min(100, brightness)) * 2.55
+        factor = (259 * (c * 2.55 + 255)) / (255 * (259 - c * 2.55)) if c != 100 else 259.0
+        lut = [max(0, min(255, int(round(factor * (v - 128) + 128 + b)))) for v in range(256)]
+        self._apply_lut(lut)
+
+    def open_adjust_dialog(self):
+        dlg = AdjustDialog(self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            b, c = dlg.values()
+            if b or c:
+                self.adjust_brightness_contrast(b, c)
+
+    def apply_blur(self, strength=4):
+        """Soft blur of the active layer (scale down and back up: fast, no extra libraries)."""
+        self.cancel_transform()
+        self._push_undo()
+        tgt = self._active_target_image()
+        w, h = tgt.width(), tgt.height()
+        k = max(2, int(strength))
+        small = tgt.scaled(max(1, w // k), max(1, h // k), Qt.AspectRatioMode.IgnoreAspectRatio,
+                           Qt.TransformationMode.SmoothTransformation)
+        out = small.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio,
+                           Qt.TransformationMode.SmoothTransformation).convertToFormat(QImage.Format.Format_ARGB32)
+        self.layers[self.active_layer_idx]["image"] = out
+        self.composite_layers()
+        self._mark_modified(True)
+
+    def zoom_to_fit(self, viewport_size):
+        iw, ih = max(1, self.image.width()), max(1, self.image.height())
+        self.set_zoom(min((viewport_size.width() - 8) / iw, (viewport_size.height() - 8) / ih))
 
     BLEND_MODES = {
         "Normal": QPainter.CompositionMode.CompositionMode_SourceOver,
@@ -1429,7 +1507,34 @@ class PaintCanvas(QWidget):
         target = path or self.file_path
         if not target:
             return False
-        if not self.image.save(target):
+        ext = os.path.splitext(target)[1].lower()
+        img = self.image
+        fmt = {".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG", ".bmp": "BMP", ".gif": "GIF",
+               ".webp": "WEBP", ".ico": "ICO"}.get(ext)
+        if ext in (".jpg", ".jpeg", ".bmp"):
+            # these formats have no transparency: flatten on white instead of black
+            flat = QImage(img.size(), QImage.Format.Format_RGB32)
+            flat.fill(QColor("#FFFFFF"))
+            pp = QPainter(flat)
+            pp.drawImage(0, 0, img)
+            pp.end()
+            img = flat
+        elif ext == ".ico" and (img.width() > 256 or img.height() > 256):
+            img = img.scaled(256, 256, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        tmp = target + ".litepad-tmp"
+        quality = 92 if fmt in ("JPEG", "WEBP") else -1
+        ok = img.save(tmp, fmt, quality) if fmt else img.save(tmp)
+        if ok:
+            try:
+                os.replace(tmp, target)
+            except OSError:
+                ok = False
+        if not ok:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
             QMessageBox.warning(self, "Save Failed", f"Could not save image:\n{target}")
             return False
         self.file_path = target
@@ -1468,6 +1573,7 @@ class ImageEditorContainer(QWidget):
         self._bind_shortcut("Ctrl+=", lambda: self.canvas.set_zoom(self.canvas.zoom + 0.2))
         self._bind_shortcut("Ctrl+-", lambda: self.canvas.set_zoom(self.canvas.zoom - 0.2))
         self._bind_shortcut("Ctrl+0", lambda: self.canvas.set_zoom(1.0))
+        self._bind_shortcut("Ctrl+9", self._zoom_fit)
 
         # Single-key tool shortcuts
         self._bind_shortcut("V", lambda: self._select_tool("move"))
@@ -1581,9 +1687,12 @@ class ImageEditorContainer(QWidget):
             ("flip_v", "Flip Vertical", lambda: self.canvas.flip(False)),
             ("gray", "Grayscale", self.canvas.apply_grayscale),
             ("invert", "Invert Colors", self.canvas.apply_invert),
+            ("adjust", "Brightness / Contrast...", self.canvas.open_adjust_dialog),
+            ("blur", "Blur (soft)", lambda: self.canvas.apply_blur(4)),
             ("zoom_out", "Zoom Out (Ctrl+-)", lambda: self.canvas.set_zoom(self.canvas.zoom - 0.2)),
             ("zoom_100", "Reset Zoom 100% (Ctrl+0)", lambda: self.canvas.set_zoom(1.0)),
             ("zoom_in", "Zoom In (Ctrl+=)", lambda: self.canvas.set_zoom(self.canvas.zoom + 0.2)),
+            ("zoom_fit", "Fit to Window (Ctrl+9)", self._zoom_fit),
         ]
 
         def _add_sep():
@@ -1629,6 +1738,7 @@ class ImageEditorContainer(QWidget):
         body.setSpacing(0)
 
         scroll = QScrollArea()
+        self._scroll = scroll
         scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
         scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         scroll.setStyleSheet("QScrollArea { background-color: #191A16; border: none; }")
@@ -1709,6 +1819,9 @@ class ImageEditorContainer(QWidget):
         self.canvas.layers_changed.connect(self._refresh_layers_ui)
         self._refresh_layers_ui()
         self._update_toolbar_context()
+
+    def _zoom_fit(self):
+        self.canvas.zoom_to_fit(self._scroll.viewport().size())
 
     def _bind_shortcut(self, key_seq, callback):
         sc = QShortcut(QKeySequence(key_seq), self)
@@ -2008,6 +2121,23 @@ class ImageEditorContainer(QWidget):
         elif kind == "invert":
             p.drawEllipse(3, 3, 10, 10)
             p.drawLine(8, 3, 8, 13)
+        elif kind == "adjust":
+            p.drawEllipse(3, 3, 10, 10)
+            p.setBrush(QColor("#F8F8F2"))
+            p.drawPie(3, 3, 10, 10, 90 * 16, 180 * 16)
+        elif kind == "blur":
+            p.setPen(Qt.PenStyle.NoPen)
+            for r, a in ((6, 60), (4, 110), (2, 200)):
+                c = QColor("#66D9EF"); c.setAlpha(a)
+                p.setBrush(c)
+                p.drawEllipse(8 - r, 8 - r, 2 * r, 2 * r)
+        elif kind == "zoom_fit":
+            p.drawRect(2, 3, 12, 10)
+            p.drawLine(5, 8, 11, 8)
+            p.drawLine(5, 8, 7, 6)
+            p.drawLine(5, 8, 7, 10)
+            p.drawLine(11, 8, 9, 6)
+            p.drawLine(11, 8, 9, 10)
         elif kind == "zoom_out":
             p.drawEllipse(3, 3, 8, 8)
             p.drawLine(10, 10, 14, 14)

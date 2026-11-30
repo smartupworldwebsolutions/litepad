@@ -1,5 +1,5 @@
 # 01 — App shell (`litepad.py`, class `LitePadApp`, lines ~660-1603)
-Last checked against code: 2026-11-28 (base b09ea1a plus the minimap-sync / storage / hover-popup commit)
+Last checked against code: 2026-12-01 (full audit session)
 
 ## What it does
 Main window (`QMainWindow`, 1320x820, title "LitePad"). Owns everything: neural brain, project indexer, settings, hotkeys, sidebar, tab groups, error panel, find bar, status bar, menus, session.
@@ -38,3 +38,10 @@ Entry: `if __name__ == "__main__"` creates `QApplication`, shows window.
 - `closeEvent` saves session but does not currently warn about unsaved tabs (verify before release).
 - State files now live in `%LOCALAPPDATA%\LitePad` (Store blocker 1 fixed in code; needs a test on a clean PC, see 09).
 - Error state per tab: always go through `_reset_container_error_state` when closing/moving/replacing a tab (see INDEX, error-state flow).
+
+## Added 2026-12-01 (audit)
+- **Drag and drop:** `LitePadApp.eventFilter` is installed on the whole `QApplication`; it catches DragEnter/DragMove/Drop events that carry local file URLs for any widget inside this window (QScintilla would otherwise swallow them) and calls `_open_dropped` (files open in the pane under the cursor; folders are added to the sidebar). Drops are deferred with `QTimer.singleShot(0, ...)` so Explorer is not blocked by dialogs. Drags that start in the sidebar and end in the sidebar are ignored. Do NOT remove `setAcceptDrops(True)` / the filter.
+- **Close with unsaved edits:** `closeEvent` calls `_confirm_close_all()` (Save / Discard / Cancel per modified tab). Test fixtures auto-answer Discard (`tests/conftest.py`), otherwise a headless test would hang on the dialog.
+- **File changed on disk:** `applicationStateChanged` -> `_check_external_changes()` compares `ed._disk_mtime`; unmodified tabs reload silently, modified tabs ask first.
+- **Find bar:** Match case / Whole word / Regex checkboxes, Find Prev (Shift+Enter), Esc closes. `replace_all` uses Python `re` and `CodeEditor.replace_whole_text` (keeps undo).
+- `close_tab_in_group` now calls `container.deleteLater()` (old open bug 6).

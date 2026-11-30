@@ -2,10 +2,11 @@ import json
 import os
 import re
 import sys
-from PyQt6.QtCore import Qt, QPoint, QTimer, QEasingCurve, QVariantAnimation, QThread, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QIcon, QKeySequence
+from PyQt6.QtCore import Qt, QEvent, QPoint, QTimer, QEasingCurve, QVariantAnimation, QThread, pyqtSignal
+from PyQt6.QtGui import QAction, QColor, QIcon, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -30,7 +31,7 @@ from neural_engine import NeuralCodeBrain, tokenize_code
 from linter import check_errors
 from formatter import format_code
 from plugin_loader import load_plugins
-from theme_monokai import SUPPORTED_LANGUAGES, build_monokai_lexer, detect_language_from_content, get_editor_font
+from theme_monokai import SUPPORTED_LANGUAGES, build_monokai_lexer, detect_language_from_content, get_editor_font, set_editor_font_size
 from buffer_index import ProjectIndexer, fuzzy_score
 from sidebar_widget import SidebarWidget
 from settings_dialog import PreferencesDialog
@@ -270,7 +271,7 @@ class CodeEditor(QsciScintilla):
             self.load_file(file_path)
 
     def setup_editor(self):
-        font = get_editor_font(10)
+        font = get_editor_font()
         self.setFont(font)
 
         bg = QColor("#272822")
@@ -383,6 +384,28 @@ class CodeEditor(QsciScintilla):
         self.setLexer(build_monokai_lexer(lang, self))
         fix_monokai_php_styles(self)
 
+    def restyle(self):
+        """Rebuild the colour lexer (after font-size changes) without touching the text."""
+        lang = self.manual_lang or self.current_lang
+        self.setLexer(build_monokai_lexer(lang, self))
+        fix_monokai_php_styles(self)
+
+    def replace_whole_text(self, new_text):
+        """Swap the document text but keep undo history, caret line and scroll position."""
+        if new_text == self.text():
+            return False
+        line, col = self.getCursorPosition()
+        first = self.firstVisibleLine()
+        data = new_text.encode("utf-8")
+        self.beginUndoAction()
+        self.SendScintilla(self.SCI_SETTARGETRANGE, 0, self.SendScintilla(self.SCI_GETLENGTH))
+        self.SendScintilla(self.SCI_REPLACETARGET, len(data), data)
+        self.endUndoAction()
+        line = min(line, max(0, self.lines() - 1))
+        self.setCursorPosition(line, min(col, len(self.text(line).rstrip("\r\n"))))
+        self.setFirstVisibleLine(first)
+        return True
+
     def auto_detect_and_style(self):
         if self.manual_lang:
             return self.manual_lang
@@ -399,6 +422,8 @@ class CodeEditor(QsciScintilla):
             return "UTF-8 BOM"
         if enc == "cp1252":
             return "CP1252"
+        if enc == "utf-16":
+            return "UTF-16"
         return "UTF-8"
 
     def eol_label(self):
@@ -499,20 +524,21 @@ class CodeEditor(QsciScintilla):
             l2 = l1
 
         self.beginUndoAction()
-        if lang in ("html", "xml"):
+        if lang in ("html", "xml", "markdown", "css"):
+            o_tok, c_tok = ("/*", "*/") if lang == "css" else ("<!--", "-->")
             for ln in range(l1, l2 + 1):
                 raw = self.text(ln).rstrip("\r\n")
                 stripped = raw.strip()
                 if not stripped:
                     continue
                 indent = raw[: len(raw) - len(raw.lstrip())]
-                if stripped.startswith("<!--") and stripped.endswith("-->"):
-                    unwrapped = stripped[4:-3].strip()
+                if stripped.startswith(o_tok) and stripped.endswith(c_tok) and len(stripped) >= len(o_tok) + len(c_tok):
+                    unwrapped = stripped[len(o_tok):-len(c_tok)].strip()
                     self.setSelection(ln, 0, ln, len(raw))
                     self.replaceSelectedText(indent + unwrapped)
                 else:
                     self.setSelection(ln, 0, ln, len(raw))
-                    self.replaceSelectedText(f"{indent}<!-- {stripped} -->")
+                    self.replaceSelectedText(f"{indent}{o_tok} {stripped} {c_tok}")
             self.endUndoAction()
             return
 
@@ -536,7 +562,7 @@ class CodeEditor(QsciScintilla):
 
     def toggle_block_comment(self):
         lang = self.auto_detect_and_style()
-        if lang in ("html", "xml"):
+        if lang in ("html", "xml", "markdown"):
             open_tok, close_tok = "<!-- ", " -->"
         elif lang == "python":
             open_tok, close_tok = '"""\n', '\n"""'
@@ -690,6 +716,8 @@ class CodeEditor(QsciScintilla):
         )
         if raw_bytes.startswith(b"\xef\xbb\xbf"):
             return "utf-8-sig", eol_mode
+        if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+            return "utf-16", eol_mode
         try:
             raw_bytes.decode("utf-8")
             return "utf-8", eol_mode
@@ -699,6 +727,8 @@ class CodeEditor(QsciScintilla):
     def load_file(self, path):
         with open(path, "rb") as f:
             raw = f.read()
+        if b"\x00" in raw[:8192] and not raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+            raise OSError("This looks like a binary file, not text (it contains NUL bytes).")
         encoding, eol_mode = self._detect_encoding_and_eol(raw)
         text = raw.decode(encoding, errors="replace")
         self._file_encoding = encoding
@@ -712,21 +742,60 @@ class CodeEditor(QsciScintilla):
         self.auto_detect_and_style()
         self.update_line_number_width()
         self.refresh_git_gutter()
+        try:
+            self._disk_mtime = os.path.getmtime(path)
+        except OSError:
+            self._disk_mtime = None
+
+    def reload_from_disk(self):
+        """Re-read the file (keeps caret line and undo history)."""
+        path = self.file_path
+        with open(path, "rb") as f:
+            raw = f.read()
+        encoding, eol_mode = self._detect_encoding_and_eol(raw)
+        self._file_encoding = encoding
+        self._eol_mode = eol_mode
+        line, col = self.getCursorPosition()
+        self.setEolMode(eol_mode)
+        self.replace_whole_text(raw.decode(encoding, errors="replace"))
+        self.convertEols(eol_mode)
+        self.setModified(False)
+        self.refresh_git_gutter()
+        self._disk_mtime = os.path.getmtime(path)
 
     def save_file(self, path=None):
         target = path or self.file_path
         if not target:
             return False
         encoding = getattr(self, "_file_encoding", "utf-8")
+        text = self.text()
         try:
-            with open(target, "w", encoding=encoding, newline="") as f:
-                f.write(self.text())
-        except (PermissionError, OSError, UnicodeEncodeError) as e:
+            try:
+                data = text.encode(encoding)
+            except UnicodeEncodeError:
+                # e.g. an emoji typed into a CP1252 file: switch the file to UTF-8 instead of failing
+                encoding = "utf-8"
+                data = text.encode(encoding)
+                self._file_encoding = encoding
+            tmp = target + ".litepad-tmp"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, target)
+        except (PermissionError, OSError) as e:
+            try:
+                if os.path.exists(target + ".litepad-tmp"):
+                    os.remove(target + ".litepad-tmp")
+            except OSError:
+                pass
             QMessageBox.warning(self, "Save Failed", f"Cannot write to file:\n{target}\n\n{e}")
             return False
         self.file_path = target
         self._eol_mode = self.eolMode()
         self.setModified(False)
+        try:
+            self._disk_mtime = os.path.getmtime(target)
+        except OSError:
+            self._disk_mtime = None
         self.auto_detect_and_style()
         self.refresh_git_gutter()
         return True
@@ -885,6 +954,76 @@ class LitePadApp(QMainWindow):
         self.lint_timer.timeout.connect(self._run_pending_lint)
 
         self.restore_session()
+        self.setAcceptDrops(True)
+        QApplication.instance().installEventFilter(self)
+        QApplication.instance().applicationStateChanged.connect(self._on_app_state_changed)
+
+    # ---- Drag and drop (files/folders from Explorer or the sidebar) ----
+    @staticmethod
+    def _dropped_local_paths(mime):
+        if mime is None or not mime.hasUrls():
+            return []
+        out = []
+        for u in mime.urls():
+            if u.isLocalFile():
+                p = u.toLocalFile()
+                if p and os.path.exists(p):
+                    out.append(os.path.normpath(p))
+        return out
+
+    def _group_at_widget(self, w):
+        while w is not None:
+            for g in self.tab_groups:
+                if w is g:
+                    return g
+            w = w.parentWidget()
+        return None
+
+    def eventFilter(self, obj, event):
+        et = event.type()
+        if et in (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop):
+            if isinstance(obj, QWidget) and obj.window() is self:
+                src = event.source()
+                paths = self._dropped_local_paths(event.mimeData())
+                if paths and not (src is not None and self.sidebar.isAncestorOf(src) and self.sidebar.isAncestorOf(obj)):
+                    if et == QEvent.Type.Drop:
+                        group = self._group_at_widget(obj)
+                        event.setDropAction(Qt.DropAction.CopyAction)
+                        event.accept()
+                        QTimer.singleShot(0, lambda p=paths, g=group: self._open_dropped(p, g))
+                    else:
+                        event.setDropAction(Qt.DropAction.CopyAction)
+                        event.accept()
+                    return True
+        return super().eventFilter(obj, event)
+
+    def _open_dropped(self, paths, group=None):
+        opened = 0
+        for p in paths:
+            try:
+                if os.path.isdir(p):
+                    self.sidebar.add_folder(p, emit_signal=True)
+                    if not self.sidebar.isVisible():
+                        self.toggle_sidebar()
+                elif os.path.isfile(p):
+                    if group is not None:
+                        self.active_group = group
+                    self.open_path(p)
+                    opened += 1
+            except Exception as e:
+                QMessageBox.warning(self, "Drop Failed", f"Cannot open:\n{p}\n\n{e}")
+        if opened:
+            self.status.showMessage(f"Opened {opened} dropped file(s)", 4000)
+
+    def dragEnterEvent(self, event):
+        if self._dropped_local_paths(event.mimeData()):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        paths = self._dropped_local_paths(event.mimeData())
+        if paths:
+            event.acceptProposedAction()
+            QTimer.singleShot(0, lambda p=paths: self._open_dropped(p))
 
     def load_settings(self):
         if os.path.isfile(SETTINGS_FILE):
@@ -905,13 +1044,12 @@ class LitePadApp(QMainWindow):
             pass
 
     def apply_editor_settings(self, ed):
-        font = get_editor_font(int(self.settings.get("font_size", 10)))
+        set_editor_font_size(self.settings.get("font_size", 10))
+        font = get_editor_font()
         ed.setFont(font)
         ed.setMarginsFont(font)
         if ed.lexer():
-            ed.lexer().setDefaultFont(font)
-            for st in range(128):
-                ed.lexer().setFont(font, st)
+            ed.restyle()
         ed.setTabWidth(int(self.settings.get("tab_width", 4)))
         ed.setIndentationsUseTabs(not bool(self.settings.get("use_spaces", True)))
         ed.setIndentationGuides(bool(self.settings.get("indent_guides", True)))
@@ -1088,11 +1226,22 @@ class LitePadApp(QMainWindow):
         btn_rep = QPushButton("Replace")
         btn_rep_all = QPushButton("Replace All")
         btn_close = QPushButton("×")
+        btn_prev = QPushButton("Find Prev")
+        btn_prev.clicked.connect(self.find_prev)
+        self.find_case = QCheckBox("Aa")
+        self.find_case.setToolTip("Match case")
+        self.find_word = QCheckBox("Word")
+        self.find_word.setToolTip("Whole word")
+        self.find_regex = QCheckBox(".*")
+        self.find_regex.setToolTip("Regular expression")
+        self.replace_input.returnPressed.connect(self.replace_one)
+        QShortcut(QKeySequence("Esc"), self.find_bar, activated=self.find_bar.hide)
+        QShortcut(QKeySequence("Shift+Return"), self.find_input, activated=self.find_prev)
         btn_find.clicked.connect(self.find_next)
         btn_rep.clicked.connect(self.replace_one)
         btn_rep_all.clicked.connect(self.replace_all)
         btn_close.clicked.connect(self.find_bar.hide)
-        for w in (self.find_input, self.replace_input, btn_find, btn_rep, btn_rep_all, btn_close):
+        for w in (self.find_input, self.replace_input, btn_prev, btn_find, self.find_case, self.find_word, self.find_regex, btn_rep, btn_rep_all, btn_close):
             fb_layout.addWidget(w)
         self.find_bar.hide()
 
@@ -1575,7 +1724,7 @@ class LitePadApp(QMainWindow):
         try:
             return self.new_tab(path)
         except (PermissionError, OSError) as e:
-            QMessageBox.warning(self, "Access Denied", f"Cannot open file:\n{path}\n\n{e}")
+            QMessageBox.warning(self, "Cannot Open File", f"Cannot open file:\n{path}\n\n{e}")
             return None
 
     def open_path_at_line(self, path, line_no):
@@ -1811,7 +1960,21 @@ class LitePadApp(QMainWindow):
         ed = self.current_editor()
         q = self.find_input.text()
         if ed and q:
-            ed.findFirst(q, False, False, False, True)
+            if not self._find(ed, q, True):
+                self.status.showMessage(f"Not found: {q}", 3000)
+
+    def _find(self, ed, q, forward):
+        if forward is False and ed.hasSelectedText():
+            l1, c1, _, _ = ed.getSelection()
+            ed.setCursorPosition(l1, c1)
+        return ed.findFirst(q, self.find_regex.isChecked(), self.find_case.isChecked(),
+                            self.find_word.isChecked(), True, forward)
+
+    def find_prev(self):
+        ed = self.current_editor()
+        q = self.find_input.text()
+        if ed and q and not self._find(ed, q, False):
+            self.status.showMessage(f"Not found: {q}", 3000)
 
     def replace_one(self):
         ed = self.current_editor()
@@ -1826,10 +1989,22 @@ class LitePadApp(QMainWindow):
         if not ed or not q:
             return
         text = ed.text()
-        count = text.count(q)
+        flags = 0 if self.find_case.isChecked() else re.IGNORECASE
+        pattern = q if self.find_regex.isChecked() else re.escape(q)
+        if self.find_word.isChecked():
+            pattern = r"\b(?:" + pattern + r")\b"
+        try:
+            rx = re.compile(pattern, flags | re.MULTILINE)
+            repl = rep if self.find_regex.isChecked() else rep.replace("\\", "\\\\")
+            new_text, count = rx.subn(repl, text)
+        except re.error as e:
+            self.status.showMessage(f"Bad search pattern: {e}", 5000)
+            return
         if count > 0:
-            ed.setText(text.replace(q, rep))
-            self.status.showMessage(f"Replaced {count} occurrences")
+            ed.replace_whole_text(new_text)
+            self.status.showMessage(f"Replaced {count} occurrence(s)")
+        else:
+            self.status.showMessage("Nothing to replace", 3000)
 
     def open_goto_anything(self):
         items = [(rel, full) for rel, full in self.indexer.files]
@@ -2012,6 +2187,7 @@ class LitePadApp(QMainWindow):
             self.closed_files_history.append(ed.file_path)
         self._reset_container_error_state(container)
         group.removeTab(index)
+        container.deleteLater()
         if group.count() == 0:
             self.new_tab(group=group)
         self.update_editor_status_badges()
@@ -2116,7 +2292,67 @@ class LitePadApp(QMainWindow):
             return
         super().keyPressEvent(event)
 
+    def _confirm_close_all(self):
+        """Ask about every modified tab. Returns False if the user cancels."""
+        for g, idx, container in list(self.iter_all_containers()):
+            ed = container if isinstance(container, ImageEditorContainer) else getattr(container, "editor", None)
+            if ed is None or not ed.isModified():
+                continue
+            g.setCurrentIndex(idx)
+            self.active_group = g
+            name = g.tabText(idx).rstrip("*").strip() or "untitled"
+            reply = QMessageBox.question(
+                self, "Unsaved Changes", f"Save changes to {name} before closing?",
+                QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+            )
+            if reply == QMessageBox.StandardButton.Cancel:
+                return False
+            if reply == QMessageBox.StandardButton.Save and not self.save_current():
+                return False
+        return True
+
+    def _on_app_state_changed(self, state):
+        if state == Qt.ApplicationState.ApplicationActive:
+            QTimer.singleShot(50, self._check_external_changes)
+
+    def _check_external_changes(self):
+        """Reload files changed by another program (silently if unsaved edits are absent)."""
+        if getattr(self, "_checking_external", False):
+            return
+        self._checking_external = True
+        try:
+            for g, idx, container in list(self.iter_all_containers()):
+                ed = getattr(container, "editor", None)
+                if ed is None or not ed.file_path:
+                    continue
+                known = getattr(ed, "_disk_mtime", None)
+                try:
+                    now = os.path.getmtime(ed.file_path)
+                except OSError:
+                    continue
+                if known is None or now == known:
+                    continue
+                ed._disk_mtime = now
+                if ed.isModified():
+                    reply = QMessageBox.question(
+                        self, "File Changed on Disk",
+                        f"{os.path.basename(ed.file_path)} was changed by another program.\n"
+                        "Reload it and lose your unsaved edits?",
+                    )
+                    if reply != QMessageBox.StandardButton.Yes:
+                        continue
+                try:
+                    ed.reload_from_disk()
+                    self.status.showMessage(f"Reloaded (changed on disk): {ed.file_path}", 5000)
+                except OSError:
+                    pass
+        finally:
+            self._checking_external = False
+
     def closeEvent(self, event):
+        if not self._confirm_close_all():
+            event.ignore()
+            return
         self.save_session()
         self._index_generation += 1
         for w in list(self._index_workers):

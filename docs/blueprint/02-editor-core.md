@@ -1,5 +1,5 @@
 # 02 — Editor core (`litepad.py` classes `CodeEditor`, `EditorTabContainer`; `theme_monokai.py`)
-Last checked against code: 2026-11-27 (commit b5460df)
+Last checked against code: 2026-12-01 (full audit session)
 
 ## CodeEditor (`QsciScintilla`, lines ~220-640)
 Constructor: `CodeEditor(neural_brain, file_path=None)`. Holds `file_path`, current language, error-marker state.
@@ -25,3 +25,9 @@ Small wrapper `QWidget` = editor + optional `CodeMinimap` side by side. Exposes 
 ## Rules / traps
 - Raw `SCI_*` message numbers are hard-coded; do not change them without checking the Scintilla docs.
 - Any new language needs: entry in `SUPPORTED_LANGUAGES`, `LANG_TO_LEXER`, `STYLE_COLORS`, extension in `NeuralCodeBrain.ext_to_lang`, `FILE_FILTERS`, and optionally linter/formatter branches.
+
+## Added 2026-12-01 (audit)
+- **HTML colours:** QScintilla's HTML lexer only knew HTML 4 tags; any other tag (`footer`, `section`, `nav`, `svg` ...) was painted entirely red including its attributes. `theme_monokai.MonokaiHTMLLexer.keywords()` now supplies HTML5 + SVG tags (`HTML5_TAGS`). Tag = pink, attribute name = green italic, value = yellow, `=` = pink. Custom elements (`<my-widget>`) are still all pink (limit of the lexer). CSS inside `<style>` is not highlighted by this lexer (limit; would need a custom lexer). `MonokaiJavaScriptLexer` adds ES6 keywords and a built-ins set (`console`, `document` ...).
+- **Font size:** `theme_monokai.set_editor_font_size()` is set from Preferences before any lexer is built; `CodeEditor.restyle()` rebuilds the lexer. Never call `lexer.setFont(plain_font, style)` for all styles (it removes italics).
+- **Files:** `load_file` detects UTF-8, UTF-8 BOM, UTF-16 (BOM) and falls back to CP1252; refuses files with NUL bytes (binary). `save_file` writes through a temp file + `os.replace`; if the text cannot be encoded (emoji in a CP1252 file) the file is saved as UTF-8. `reload_from_disk`, `replace_whole_text` (undo-safe replacement, used by Format and Replace All).
+- **Comments:** CSS now uses `/* */` (was `//`, invalid CSS); Markdown uses `<!-- -->`.

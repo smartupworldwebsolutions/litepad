@@ -22,16 +22,53 @@ PURPLE = QColor("#AE81FF")
 ORANGE = QColor("#FD971F")
 COMMENT = QColor("#75715E")
 
+# The stock QScintilla HTML lexer only knows HTML 4 tags. For any other tag (footer,
+# section, header, nav, main, svg ...) it paints the WHOLE tag red, attributes and values
+# included. These lists teach it HTML5 + SVG + common media/form tags.
+HTML5_TAGS = (
+    "a abbr acronym address applet area article aside audio b base basefont bdi bdo big "
+    "blockquote body br button canvas caption center cite code col colgroup data datalist dd del "
+    "details dfn dialog dir div dl dt em embed fieldset figcaption figure font footer form frame "
+    "frameset h1 h2 h3 h4 h5 h6 head header hgroup hr html i iframe img input ins kbd label legend "
+    "li link main map mark menu meta meter nav noframes noscript object ol optgroup option output p "
+    "param picture pre progress q rp rt ruby s samp script section select slot small source span "
+    "strike strong style sub summary sup table tbody td template textarea tfoot th thead time title "
+    "tr track tt u ul var video wbr "
+    "svg g path circle rect line polyline polygon ellipse text tspan defs use symbol image "
+    "linearGradient radialGradient stop clipPath mask pattern filter foreignObject marker "
+    "math"
+)
+
+
+class MonokaiHTMLLexer(QsciLexerHTML):
+    def keywords(self, kwset):
+        if kwset == 1:
+            return HTML5_TAGS
+        return super().keywords(kwset)
+
+
+class MonokaiJavaScriptLexer(QsciLexerJavaScript):
+    def keywords(self, kwset):
+        if kwset == 1:
+            base = super().keywords(1) or ""
+            return base + " let const async await of yield static get set from as null undefined true false"
+        if kwset == 2:
+            return ("console document window Math JSON Object Array String Number Boolean Date RegExp "
+                    "Promise Map Set Symbol Error localStorage sessionStorage navigator location "
+                    "fetch setTimeout setInterval parseInt parseFloat this self globalThis require module exports")
+        return super().keywords(kwset)
+
+
 SUPPORTED_LANGUAGES = [
     "plain", "php", "html", "css", "javascript", "python",
     "json", "sql", "xml", "markdown", "yaml", "cpp"
 ]
 
 LANG_TO_LEXER = {
-    "php": QsciLexerHTML,
-    "html": QsciLexerHTML,
+    "php": MonokaiHTMLLexer,
+    "html": MonokaiHTMLLexer,
     "css": QsciLexerCSS,
-    "javascript": QsciLexerJavaScript,
+    "javascript": MonokaiJavaScriptLexer,
     "python": QsciLexerPython,
     "json": QsciLexerJSON,
     "sql": QsciLexerSQL,
@@ -51,7 +88,11 @@ STYLE_COLORS = {
         "HTMLNumber": PURPLE,
         "HTMLDoubleQuotedString": YELLOW,
         "HTMLSingleQuotedString": YELLOW,
-        "OtherInTag": FG,
+        "OtherInTag": PINK,
+        "HTMLValue": YELLOW,
+        "JavaScriptRegex": YELLOW,
+        "JavaScriptUnclosedString": PINK,
+        "PHPDefault": FG,
         "HTMLComment": COMMENT,
         "Entity": PURPLE,
         "XMLTagEnd": PINK,
@@ -230,8 +271,20 @@ ITALIC_STYLES = {
 }
 
 
-def get_editor_font(size=10):
-    font = QFont("Consolas", size)
+_FONT_SIZE = 10
+
+
+def set_editor_font_size(size):
+    """Font size used for every new lexer (Preferences > font_size)."""
+    global _FONT_SIZE
+    try:
+        _FONT_SIZE = max(6, min(48, int(size)))
+    except (TypeError, ValueError):
+        _FONT_SIZE = 10
+
+
+def get_editor_font(size=None):
+    font = QFont("Consolas", _FONT_SIZE if size is None else size)
     font.setFixedPitch(True)
     font.setStyleHint(QFont.StyleHint.Monospace)
     font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
@@ -276,8 +329,8 @@ def build_monokai_lexer(lang, parent):
     if not lexer_cls:
         return None
     lexer = lexer_cls(parent)
-    base_font = get_editor_font(10)
-    italic_font = get_editor_font(10)
+    base_font = get_editor_font()
+    italic_font = get_editor_font()
     italic_font.setItalic(True)
 
     lexer.setDefaultFont(base_font)
@@ -288,7 +341,11 @@ def build_monokai_lexer(lang, parent):
         lexer.setFont(base_font, style)
         lexer.setColor(FG, style)
 
-    color_map = STYLE_COLORS.get(lexer_cls, {})
+    color_map = {}
+    for base_cls, cmap in STYLE_COLORS.items():
+        if issubclass(lexer_cls, base_cls):
+            color_map = cmap
+            break
     for attr_name, color in color_map.items():
         style_id = getattr(lexer_cls, attr_name, None)
         if isinstance(style_id, int):

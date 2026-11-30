@@ -1,6 +1,6 @@
 import os
 import shutil
-from PyQt6.QtCore import Qt, QPoint, QSize, pyqtSignal
+from PyQt6.QtCore import Qt, QMimeData, QPoint, QSize, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap, QStandardItem, QStandardItemModel
 from PyQt6.QtWidgets import (
     QDialog,
@@ -171,6 +171,32 @@ class CompactRowDelegate(QStyledItemDelegate):
         return sz
 
 
+class SidebarModel(QStandardItemModel):
+    """Tree model whose drags carry real file URLs (drop a file on the editor to open it)."""
+
+    def mimeTypes(self):
+        return ["text/uri-list"]
+
+    def mimeData(self, indexes):
+        urls = []
+        for idx in indexes:
+            item = self.itemFromIndex(idx)
+            if item is None or item.data(ROLE_IS_EMPTY_PLACEHOLDER):
+                continue
+            path = item.data(ROLE_PATH)
+            if path:
+                urls.append(QUrl.fromLocalFile(path))
+        if not urls:
+            return None
+        md = QMimeData()
+        md.setUrls(urls)
+        return md
+
+    def flags(self, index):
+        fl = super().flags(index)
+        return (fl | Qt.ItemFlag.ItemIsDragEnabled) & ~Qt.ItemFlag.ItemIsDropEnabled
+
+
 class SidebarTreeView(QTreeView):
     dir_toggled = pyqtSignal(object)
     file_activated = pyqtSignal(object)
@@ -238,10 +264,13 @@ class SidebarWidget(QWidget):
         tb_layout.addWidget(add_btn)
         layout.addWidget(top_bar)
 
-        self.model = QStandardItemModel(self)
+        self.model = SidebarModel(self)
         self.tree = SidebarTreeView(self)
         self.tree.setModel(self.model)
         self.tree.setHeaderHidden(True)
+        self.tree.setDragEnabled(True)
+        self.tree.setDragDropMode(QTreeView.DragDropMode.DragOnly)
+        self.tree.setDefaultDropAction(Qt.DropAction.CopyAction)
         self.tree.setIndentation(12)
         self.tree.setIconSize(QSize(15, 15))
         self.tree.setUniformRowHeights(True)
