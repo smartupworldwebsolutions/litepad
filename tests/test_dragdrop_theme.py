@@ -409,3 +409,18 @@ def test_preview_tabs(tmp_path):
     assert count() == n1 + 2 and w._preview is not None
     w.preview_path(files[2])                       # still locked tab c
     assert count() == n1 + 2
+
+
+def test_error_marker_and_no_php_semicolon_false_positive():
+    import litepad
+    from PyQt6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    w = litepad.LitePadApp(); ed = w.current_editor()
+    ed.setText("a\nb\nc\n"); ed.highlight_errors([(2, "x")])
+    assert ed.markersAtLine(1) & (1 << ed.ERROR_DOT_MARKER)
+    assert not ed.markersAtLine(0) & (1 << ed.ERROR_DOT_MARKER)
+    ed.clear_error_highlights()
+    assert not ed.markersAtLine(1) & (1 << ed.ERROR_DOT_MARKER)
+    src = "<?php if (x() > 1) : // Are there comments? ?>\n<?php echo 1 ?>\n"
+    errs = w.neural.detect_anomalies("php", src, active_packages={"php"})
+    assert not [e for e in errs if "missing ';' before" in e[1]]

@@ -888,11 +888,7 @@ class NeuralCodeBrain:
             if any(p in packages for p in ("php", "javascript", "cpp")):
                 if re.search(r"(;;|===\s*;)", s) and "for" not in s:
                     anomalies.append((line_no, f"Neural Anomaly: unusual token sequence in '{s[:40]}'"))
-            if "php" in packages and "<?php" in s and "?>" in s:
-                inner = s.split("<?php", 1)[1].split("?>", 1)[0].strip()
-                if inner and not inner.startswith(("#", "//", "/*")):
-                    if not inner.endswith((";", "{", "}", ":")):
-                        anomalies.append((line_no, "Neural Anomaly: inline PHP statement likely missing ';' before '?>'"))
+            # NOTE: a missing ';' right before '?>' is valid PHP ('?>' ends the statement), so it is never flagged.
 
         if editor_key is not None:
             self.cache_editor_errors(editor_key, anomalies, lang=lang_norm, file_path=file_path, text=text)

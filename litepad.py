@@ -277,6 +277,8 @@ def fix_monokai_php_styles(editor):
 
 class CodeEditor(QsciScintilla):
     ERROR_INDICATOR = 8
+    ERROR_DOT_MARKER = 5    # red dot in the symbol margin
+    ERROR_LINE_MARKER = 6   # faint red tint over the whole line
     MARKER_GIT_ADDED = 1
     MARKER_GIT_MODIFIED = 2
     MARKER_GIT_DELETED = 3
@@ -357,8 +359,15 @@ class CodeEditor(QsciScintilla):
             (1 << self.MARKER_GIT_ADDED)
             | (1 << self.MARKER_GIT_MODIFIED)
             | (1 << self.MARKER_GIT_DELETED)
-            | (1 << self.BOOKMARK_MARKER),
+            | (1 << self.BOOKMARK_MARKER)
+            | (1 << self.ERROR_DOT_MARKER),
         )
+        # problems: red dot beside the line number + a very faint tint (no wavy underline)
+        self.markerDefine(QsciScintilla.MarkerSymbol.Circle, self.ERROR_DOT_MARKER)
+        self.setMarkerBackgroundColor(QColor("#F92672"), self.ERROR_DOT_MARKER)
+        self.setMarkerForegroundColor(QColor("#F92672"), self.ERROR_DOT_MARKER)
+        self.markerDefine(QsciScintilla.MarkerSymbol.Background, self.ERROR_LINE_MARKER)
+        self.setMarkerBackgroundColor(QColor("#3A2A2E"), self.ERROR_LINE_MARKER)
 
         self.setFolding(QsciScintilla.FoldStyle.PlainFoldStyle, 2)
         self.setMarginWidth(2, 14)
@@ -1134,16 +1143,15 @@ class CodeEditor(QsciScintilla):
             self.showUserList(1, suggestions)
 
     def clear_error_highlights(self):
-        self.clearIndicatorRange(
-            0, 0, max(0, self.lines() - 1), 1000, self.ERROR_INDICATOR
-        )
+        self.markerDeleteAll(self.ERROR_DOT_MARKER)
+        self.markerDeleteAll(self.ERROR_LINE_MARKER)
 
     def highlight_errors(self, errors):
         self.clear_error_highlights()
         for line_no, _ in errors:
             idx = max(0, min(line_no - 1, self.lines() - 1))
-            line_len = max(1, len(self.text(idx)))
-            self.fillIndicatorRange(idx, 0, idx, line_len, self.ERROR_INDICATOR)
+            self.markerAdd(idx, self.ERROR_DOT_MARKER)
+            self.markerAdd(idx, self.ERROR_LINE_MARKER)
 
     def _detect_encoding_and_eol(self, raw_bytes):
         eol_mode = (
