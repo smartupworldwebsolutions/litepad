@@ -222,3 +222,13 @@ def test_css_comment_uses_block_comment(app):
     assert ed.text().strip() == "/* a { color: red; } */"
     ed.toggle_comment()
     assert ed.text().strip() == "a { color: red; }"
+
+
+def test_gutter_stays_dark_after_lexer_rebuild(app):
+    ed = app.current_editor()
+    ed.setText("<?php\nif (1) {\n}\n")
+    ed.set_language_manual("php")
+    app.apply_editor_settings(ed)
+    assert ed.SendScintilla(2482, 33) == 0x222827  # line-number back colour #272822 (BGR)
+    ed.set_language_manual("html")
+    assert ed.SendScintilla(2482, 33) == 0x222827

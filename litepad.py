@@ -329,8 +329,9 @@ class CodeEditor(QsciScintilla):
         )
 
         self.setFolding(QsciScintilla.FoldStyle.PlainFoldStyle, 2)
-        self.setMarginWidth(2, 10)
+        self.setMarginWidth(2, 14)
         self.setFoldMarginColors(gutter_bg, gutter_bg)
+        self.style_gutter()
         self.SendScintilla(SCI_SETMARGINLEFT, 0, 6)
         self.SendScintilla(SCI_SETMARGINRIGHT, 0, 6)
         self.update_line_number_width()
@@ -383,12 +384,29 @@ class CodeEditor(QsciScintilla):
         self.current_lang = lang
         self.setLexer(build_monokai_lexer(lang, self))
         fix_monokai_php_styles(self)
+        self.style_gutter()
+
+    def style_gutter(self):
+        """Dark gutter + Sublime-style fold arrows. setLexer() resets the line-number style to
+        light grey, so this must run after EVERY setLexer call."""
+        gutter_bg = QColor("#272822")
+        self.setMarginsBackgroundColor(gutter_bg)
+        self.setMarginsForegroundColor(QColor("#8F908A"))
+        self.setFoldMarginColors(gutter_bg, gutter_bg)
+        arrow = 0x8A908F  # #8F908A as BGR
+        for num, sym in ((30, 2), (31, 14), (25, 2), (26, 5), (27, 5), (28, 5), (29, 5)):
+            # 30 closed fold = right arrow, 31 open fold = down arrow, the rest empty
+            self.SendScintilla(2040, num, sym)       # SCI_MARKERDEFINE
+            self.SendScintilla(2041, num, arrow)     # SCI_MARKERSETFORE
+            self.SendScintilla(2042, num, arrow)     # SCI_MARKERSETBACK
+        self.setMarginWidth(2, 14)
 
     def restyle(self):
         """Rebuild the colour lexer (after font-size changes) without touching the text."""
         lang = self.manual_lang or self.current_lang
         self.setLexer(build_monokai_lexer(lang, self))
         fix_monokai_php_styles(self)
+        self.style_gutter()
 
     def replace_whole_text(self, new_text):
         """Swap the document text but keep undo history, caret line and scroll position."""
@@ -413,6 +431,7 @@ class CodeEditor(QsciScintilla):
         if detected != self.current_lang:
             self.current_lang = detected
             self.setLexer(build_monokai_lexer(detected, self))
+            self.style_gutter()
         fix_monokai_php_styles(self)
         return self.current_lang
 

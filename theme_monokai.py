@@ -329,6 +329,14 @@ def build_monokai_lexer(lang, parent):
     if not lexer_cls:
         return None
     lexer = lexer_cls(parent)
+    for setter, val in (("setFoldCompact", False), ("setFoldPreprocessor", True),
+                        ("setFoldComments", True), ("setFoldScriptComments", True)):
+        fn = getattr(lexer, setter, None)
+        if fn:
+            try:
+                fn(val)
+            except TypeError:
+                pass
     base_font = get_editor_font()
     italic_font = get_editor_font()
     italic_font.setItalic(True)
