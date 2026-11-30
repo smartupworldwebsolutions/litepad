@@ -267,3 +267,21 @@ def test_hover_core_not_used_for_non_php_or_unknown(app, tmp_path):
     ed2 = app.new_tab(str(php))
     app._on_hover_dwell(ed2, ed2.positionFromLineIndex(1, 3), 10, 10)
     assert not app._def_popup.isVisible()
+
+
+def test_save_as_works_for_image_tabs(app, tmp_path):
+    from PyQt6.QtGui import QImage, QColor
+    from image_editor import ImageEditorContainer
+    src = tmp_path / "a.png"
+    img = QImage(8, 8, QImage.Format.Format_ARGB32)
+    img.fill(QColor("#FF0000"))
+    assert img.save(str(src))
+    app.new_tab(str(src))
+    c = app.current_container()
+    assert isinstance(c, ImageEditorContainer)
+    dest = tmp_path / "copy"  # no extension -> .png is added
+    assert app._save_image_as(c, str(dest))
+    assert (tmp_path / "copy.png").exists()
+    assert c.file_path == str(tmp_path / "copy.png")
+    assert app.active_group.tabText(app.active_group.indexOf(c)) == "copy.png"
+    c.canvas._mark_modified(False)

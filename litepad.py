@@ -1629,7 +1629,35 @@ class LitePadApp(QMainWindow):
             return False
         return self.save_current_as()
 
+    IMAGE_SAVE_FILTERS = (
+        "PNG Image (*.png);;JPEG Image (*.jpg *.jpeg);;WebP Image (*.webp);;"
+        "BMP Image (*.bmp);;GIF Image (*.gif);;Icon (*.ico);;All Files (*.*)"
+    )
+
+    def _save_image_as(self, c, path=None):
+        """Save As for image tabs (the text-editor path below ignores them)."""
+        if path is None:
+            start = c.file_path or ""
+            path, _ = QFileDialog.getSaveFileName(self, "Save Image As", start, self.IMAGE_SAVE_FILTERS)
+        if not path:
+            return False
+        if not os.path.splitext(path)[1]:
+            path += ".png"
+        if not c.save_file(path):
+            return False
+        group = next((g for g, i, w in self.iter_all_containers() if w is c), None)
+        if group is not None:
+            idx = group.indexOf(c)
+            if idx != -1:
+                group.setTabText(idx, os.path.basename(path))
+        self.update_title()
+        self.status.showMessage(f"Saved image: {path}")
+        return True
+
     def save_current_as(self):
+        c = self.current_container()
+        if isinstance(c, ImageEditorContainer):
+            return self._save_image_as(c)
         ed = self.current_editor()
         if not ed:
             return False
