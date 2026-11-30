@@ -100,9 +100,12 @@ DEFAULT_SETTINGS = {
     "show_line_numbers": True,
     "indent_guides": True,
     "show_minimap": True,
+    "rulers": [],
 }
 
 DEFAULT_HOTKEYS = {
+    "font_increase": "Ctrl+=",
+    "font_decrease": "Ctrl+-",
     "new_file": "Ctrl+N",
     "open_file": "Ctrl+O",
     "open_folder": "Ctrl+Shift+O",
@@ -294,11 +297,15 @@ class CodeEditor(QsciScintilla):
         self.setTabWidth(4)
         self.setAutoIndent(True)
         self.setIndentationGuides(True)
-        self.setIndentationGuidesForegroundColor(QColor("#49483E"))
+        self.setIndentationGuidesForegroundColor(QColor("#3B3A32"))
         self.setIndentationGuidesBackgroundColor(bg)
         self.setBraceMatching(QsciScintilla.BraceMatch.SloppyBraceMatch)
-        self.setMatchedBraceBackgroundColor(QColor("#49483E"))
-        self.setMatchedBraceForegroundColor(QColor("#A6E22E"))
+        self.setMatchedBraceBackgroundColor(QColor("#3E3D32"))
+        self.setMatchedBraceForegroundColor(QColor("#E6DB74"))
+        self.setUnmatchedBraceBackgroundColor(QColor("#272822"))
+        self.setUnmatchedBraceForegroundColor(QColor("#F92672"))
+        self.setCaretWidth(1)
+        self.setMarginsForegroundColor(QColor("#90908A"))
         self.setUtf8(True)
 
         # Margin 0: Line Numbers | Margin 1: Git Diff Gutter | Margin 2: Code Folding
@@ -391,14 +398,15 @@ class CodeEditor(QsciScintilla):
         light grey, so this must run after EVERY setLexer call."""
         gutter_bg = QColor("#272822")
         self.setMarginsBackgroundColor(gutter_bg)
-        self.setMarginsForegroundColor(QColor("#8F908A"))
+        self.setMarginsForegroundColor(QColor("#90908A"))
         self.setFoldMarginColors(gutter_bg, gutter_bg)
-        arrow = 0x8A908F  # #8F908A as BGR
-        for num, sym in ((30, 2), (31, 14), (25, 2), (26, 5), (27, 5), (28, 5), (29, 5)):
+        open_c, closed_c = 0x5E7175, 0x2EE2A6  # #75715E (expanded) / #A6E22E (collapsed) as BGR
+        for num, sym, col in ((30, 2, closed_c), (31, 6, open_c), (25, 2, closed_c),
+                              (26, 5, open_c), (27, 5, open_c), (28, 5, open_c), (29, 5, open_c)):
             # 30 closed fold = right arrow, 31 open fold = down arrow, the rest empty
             self.SendScintilla(2040, num, sym)       # SCI_MARKERDEFINE
-            self.SendScintilla(2041, num, arrow)     # SCI_MARKERSETFORE
-            self.SendScintilla(2042, num, arrow)     # SCI_MARKERSETBACK
+            self.SendScintilla(2041, num, col)       # SCI_MARKERSETFORE
+            self.SendScintilla(2042, num, col)       # SCI_MARKERSETBACK
         self.setMarginWidth(2, 14)
 
     def restyle(self):
@@ -1077,6 +1085,15 @@ class LitePadApp(QMainWindow):
             if self.word_wrap_enabled
             else QsciScintilla.WrapMode.WrapNone
         )
+        ed.SendScintilla(2695)  # SCI_MULTIEDGECLEARALL
+        rulers = self.settings.get("rulers") or []
+        if isinstance(rulers, list) and rulers:
+            ed.SendScintilla(2363, 3)  # SCI_SETEDGEMODE = EDGE_MULTILINE
+            for col in rulers:
+                if isinstance(col, int) and col > 0:
+                    ed.SendScintilla(2694, col, 0x32313B)  # SCI_MULTIEDGEADDLINE, #3B3A32
+        else:
+            ed.SendScintilla(2363, 0)
         if bool(self.settings.get("show_line_numbers", True)):
             ed.update_line_number_width()
         else:
@@ -1100,8 +1117,38 @@ class LitePadApp(QMainWindow):
         except OSError:
             pass
 
+    def _tab_close_icons(self):
+        """Draw the grey/white tab close crosses once into the user data folder; returns QSS paths."""
+        from PyQt6.QtGui import QPixmap, QPainter, QPen
+        out = {}
+        try:
+            for name, col in (("tab_close", "#6E6F68"), ("tab_close_hover", "#F8F8F2")):
+                path = os.path.join(DATA_DIR, name + ".png")
+                if not os.path.isfile(path):
+                    pm = QPixmap(16, 16)
+                    pm.fill(Qt.GlobalColor.transparent)
+                    pp = QPainter(pm)
+                    pp.setRenderHint(QPainter.RenderHint.Antialiasing)
+                    pp.setPen(QPen(QColor(col), 1.6))
+                    pp.drawLine(5, 5, 11, 11)
+                    pp.drawLine(11, 5, 5, 11)
+                    pp.end()
+                    pm.save(path)
+                out[name] = path.replace("\\", "/")
+        except Exception:
+            pass
+        return out
+
     def apply_theme(self):
-        self.setStyleSheet("""
+        icons = self._tab_close_icons()
+        close_qss = ""
+        if icons.get("tab_close"):
+            close_qss = (
+                "QTabBar::close-button { image: url(%s); subcontrol-position: right; margin: 0 2px; }"
+                "QTabBar::close-button:hover { image: url(%s); background: #3E3D32; border-radius: 3px; }"
+                % (icons["tab_close"], icons["tab_close_hover"])
+            )
+        self.setStyleSheet(close_qss + """
             QMainWindow, QWidget, QDialog {
                 background-color: #272822;
                 color: #F8F8F2;
@@ -1120,23 +1167,28 @@ class LitePadApp(QMainWindow):
                 background-color: #3E3D32;
                 color: #FFFFFF;
             }
-            QScrollBar:horizontal, QScrollBar:vertical {
-                background: #1E1F1C;
-                width: 8px;
-                height: 8px;
-            }
-            QScrollBar::handle:horizontal, QScrollBar::handle:vertical {
-                background: #49483E;
-                border-radius: 4px;
-            }
+            QScrollBar:vertical { background: transparent; width: 10px; margin: 0; }
+            QScrollBar:horizontal { background: transparent; height: 10px; margin: 0; }
+            QScrollBar::handle:vertical { background: rgba(255,255,255,46); border-radius: 3px; min-height: 30px; margin: 2px 2px 2px 2px; }
+            QScrollBar::handle:horizontal { background: rgba(255,255,255,46); border-radius: 3px; min-width: 30px; margin: 2px 2px 2px 2px; }
+            QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover { background: rgba(255,255,255,90); }
+            QScrollBar::handle:vertical:pressed, QScrollBar::handle:horizontal:pressed { background: rgba(255,255,255,128); }
+            QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; background: none; border: none; }
+            QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
             QTabWidget::pane { border: none; }
+            QTabBar { background-color: #1B1C18; }
             QTabBar::tab {
-                background-color: #3E3D32;
-                color: #CFCFC2;
-                padding: 7px 16px;
-                border-right: 1px solid #272822;
+                background-color: #1B1C18;
+                color: #8F908A;
+                padding: 8px 14px;
+                min-width: 48px;
+                max-width: 220px;
+                border-right: 1px solid #2E2F29;
+                border-top-left-radius: 4px;
+                border-top-right-radius: 4px;
             }
-            QTabBar::tab:selected { background-color: #272822; color: #FFFFFF; }
+            QTabBar::tab:hover { background-color: #22231E; color: #CFCFC2; }
+            QTabBar::tab:selected { background-color: #272822; color: #F8F8F2; }
             QMenuBar { background-color: #1E1F1C; color: #F8F8F2; }
             QMenuBar::item:selected, QMenu::item:selected { background-color: #49483E; }
             QMenu { background-color: #272822; color: #F8F8F2; border: 1px solid #49483E; padding: 4px 0px; }
@@ -1155,7 +1207,8 @@ class LitePadApp(QMainWindow):
                 padding: 5px 10px;
             }
             QPushButton:hover { background-color: #5E5D52; }
-            QStatusBar { background-color: #1E1F1C; color: #CFCFC2; border-top: 1px solid #3E3D32; }
+            QStatusBar { background-color: #1E1F1C; color: #8F908A; border-top: 1px solid #171815; min-height: 22px; font-size: 11px; }
+            QStatusBar::item { border: none; }
         """)
 
     def _create_tab_group(self):
@@ -1318,13 +1371,13 @@ class LitePadApp(QMainWindow):
 
         self.cursor_label = QLabel("Ln 1, Col 1  ")
         self.enc_label = QLabel("UTF-8")
-        self.enc_label.setStyleSheet("color: #A6A89E; font-size: 11px; padding: 0 6px;")
+        self.enc_label.setStyleSheet("color: #8F908A; font-size: 11px; padding: 0 6px;")
         self.eol_label = QLabel("LF")
-        self.eol_label.setStyleSheet("color: #A6A89E; font-size: 11px; padding: 0 6px;")
+        self.eol_label.setStyleSheet("color: #8F908A; font-size: 11px; padding: 0 6px;")
         self.fw_label = QLabel("")
         self.fw_label.setStyleSheet("color: #A6E22E; padding: 0 8px;")
         self.lang_btn = QPushButton("PLAIN")
-        self.lang_btn.setStyleSheet("background: transparent; color: #CFCFC2; padding: 2px 8px;")
+        self.lang_btn.setStyleSheet("QPushButton { background: transparent; color: #8F908A; font-size: 11px; padding: 2px 8px; } QPushButton:hover { color: #F8F8F2; }")
         self.lang_btn.clicked.connect(self.choose_syntax_menu)
 
         self.status.addPermanentWidget(self.error_btn)
@@ -1442,6 +1495,9 @@ class LitePadApp(QMainWindow):
         act_mm.setChecked(self.minimap_enabled)
         self._add_action(view_menu, "toggle_wrap", "Word Wrap", self.toggle_word_wrap, checkable=True)
         self._add_action(view_menu, "toggle_fullscreen", "Toggle Full Screen", self.toggle_fullscreen)
+        act_fi = self._add_action(view_menu, "font_increase", "Increase Font Size", lambda: self.change_font_size(1))
+        act_fi.setShortcuts([QKeySequence(self.hotkeys.get("font_increase", "Ctrl+=")), QKeySequence("Ctrl++")])
+        self._add_action(view_menu, "font_decrease", "Decrease Font Size", lambda: self.change_font_size(-1))
         layout_menu = view_menu.addMenu("Layout")
         self._add_action(layout_menu, "layout_single", "Single", lambda: self.set_editor_layout("single"))
         self._add_action(layout_menu, "layout_cols_2", "Columns: 2", lambda: self.set_editor_layout("cols_2"))
@@ -1697,6 +1753,36 @@ class LitePadApp(QMainWindow):
             anim.finished.connect(self.sidebar.hide)
         self._sidebar_anim = anim
         anim.start()
+
+    def change_font_size(self, delta):
+        size = max(6, min(36, int(self.settings.get("font_size", 10)) + delta))
+        self.settings["font_size"] = size
+        self.save_settings()
+        for _, _, container in self.iter_all_containers():
+            if hasattr(container, "editor"):
+                self.apply_editor_settings(container.editor)
+        self.status.showMessage(f"Font size {size}", 2000)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._apply_dark_titlebar()
+
+    def _apply_dark_titlebar(self):
+        """Windows 10/11: dark title bar in the app colours (ignored elsewhere)."""
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+            hwnd = int(self.winId())
+            dwm = ctypes.windll.dwmapi
+            one = ctypes.c_int(1)
+            dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(one), 4)       # immersive dark mode
+            cap = ctypes.c_int(0x1C1F1E)                                      # #1E1F1C as 0x00BBGGRR
+            dwm.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(cap), 4)         # caption colour (Win11)
+            txt = ctypes.c_int(0xF2F8F8)
+            dwm.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(txt), 4)         # caption text colour
+        except Exception:
+            pass
 
     def toggle_word_wrap(self):
         self.word_wrap_enabled = not self.word_wrap_enabled

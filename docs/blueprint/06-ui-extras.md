@@ -26,3 +26,6 @@ Right-side painter widget (default 110 px, user-resizable 60-320 px by dragging 
 - Adding a new action: add id to `DEFAULT_HOTKEYS`, register with `_add_action`, it then appears in the Keybindings tab automatically.
 - Keep the large-file limits of minimap, linter (`MAX_LINT_*`) and neural engine (`MAX_SCAN_*`) equal; change all three together.
 - `_rebuild_cache(repaint=False)` is used from `paintEvent` so painting never schedules another paint.
+
+## Added 2026-12-01 (Phase 1 visual pass)
+- Look is driven by the QSS string in `LitePadApp.apply_theme` (scrollbars, tabs, status bar) plus `CodeEditor.style_gutter()` (gutter colours and fold arrows: marker 30 = collapsed right arrow, 31 = expanded down arrow, Scintilla symbol ids 2 and 6). Tab close icons are PNGs drawn by `_tab_close_icons()` into `DATA_DIR`. Rulers: setting `rulers` (list of columns) -> `apply_editor_settings`. Title bar: `_apply_dark_titlebar()` (Windows only).

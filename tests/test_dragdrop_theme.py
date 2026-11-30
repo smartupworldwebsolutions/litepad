@@ -232,3 +232,19 @@ def test_gutter_stays_dark_after_lexer_rebuild(app):
     assert ed.SendScintilla(2482, 33) == 0x222827  # line-number back colour #272822 (BGR)
     ed.set_language_manual("html")
     assert ed.SendScintilla(2482, 33) == 0x222827
+
+
+def test_phase1_visual_settings(app):
+    ed = app.current_editor()
+    app.settings["rulers"] = [80, 120]
+    app.apply_editor_settings(ed)
+    assert ed.SendScintilla(2362) == 3  # SCI_GETEDGEMODE == EDGE_MULTILINE
+    app.settings["rulers"] = []
+    app.apply_editor_settings(ed)
+    assert ed.SendScintilla(2362) == 0
+    before = int(app.settings.get("font_size", 10))
+    app.change_font_size(2)
+    assert app.settings["font_size"] == before + 2
+    app.change_font_size(-2)
+    assert ed.SendScintilla(2189) == 1  # SCI_GETCARETWIDTH
+    assert "font_decrease" in app.actions_map
