@@ -424,3 +424,19 @@ def test_error_marker_and_no_php_semicolon_false_positive():
     src = "<?php if (x() > 1) : // Are there comments? ?>\n<?php echo 1 ?>\n"
     errs = w.neural.detect_anomalies("php", src, active_packages={"php"})
     assert not [e for e in errs if "missing ';' before" in e[1]]
+
+
+def test_fold_badge_click_unfolds():
+    import litepad
+    from PyQt6.QtWidgets import QApplication
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtCore import Qt, QPoint
+    app = QApplication.instance() or QApplication([])
+    w = litepad.LitePadApp(); w.resize(520, 200); w.show(); ed = w.current_editor()
+    ed.setText("<div>\n  <p>\n  </p>\n</div>\n<p>x</p>\n"); ed.set_language_manual("html")
+    ed.SendScintilla(ed.SCI_COLOURISE, 0, -1); app.processEvents()
+    ed.toggle_fold_line(0)
+    assert ed.SendScintilla(2230, 0) == 0
+    ex = ed.SendScintilla(2164, ed.SendScintilla(2136, 0))
+    QTest.mouseClick(ed.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(ex + 12, 10))
+    assert ed.SendScintilla(2230, 0) == 1

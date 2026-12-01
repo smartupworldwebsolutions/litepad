@@ -54,6 +54,7 @@ Last updated: 2026-12-01 (full audit: drag and drop, HTML colours, file safety, 
 4. MSIX package + WACK test + Partner Center submission.
 
 ## Changelog (newest first, one line each)
+- 2026-12-01: Fold badge is now a filled yellow block with three dots (style 1 standard, STYLE_FOLDDISPLAYTEXT yellow back/dark fore) and clicking the badge unfolds (CodeEditor._click_on_fold_badge). Checked in headless render only.
 - 2026-12-01: Matching-tag highlight is now a dotted underline under the tag name (Scintilla indicator style 10; style 1 is a wavy squiggle, 4 is strike-through). Checked in headless render only.
 - 2026-12-01: Problems now show as a red dot in the gutter beside the line number + faint line tint (no wavy underline). Removed false alarm "inline PHP statement likely missing ';' before '?>'" (valid PHP: '?>' ends a statement) from neural_engine.detect_anomalies. Gutter render checked headless only.
 - 2026-12-01: Preview tabs like Sublime: sidebar single click opens a temporary tab (grey title) that the next single click on an unopened file replaces in place; double click, editing, or Open locks it; clicking top tabs leaves it as is; already-open files just switch. Off switch: "preview_tabs": false in settings. Test: test_preview_tabs. Not run on a real display.

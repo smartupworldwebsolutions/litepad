@@ -444,10 +444,10 @@ class CodeEditor(QsciScintilla):
             self.SendScintilla(2042, num, col)       # SCI_MARKERSETBACK
         self.setMarginWidth(2, 14)
         # collapsed block shows a boxed "..." badge (like Sublime); clicking it unfolds
-        self.SendScintilla(2722, 0, "\u2026".encode("utf-8"))   # SCI_SETDEFAULTFOLDDISPLAYTEXT
-        self.SendScintilla(2701, 2)                              # SCI_FOLDDISPLAYTEXTSETSTYLE = boxed
-        self.SendScintilla(2051, 39, 0x74DBE6)                   # STYLE_FOLDDISPLAYTEXT fore #E6DB74
-        self.SendScintilla(2052, 39, 0x323D3E)                   # back #3E3D32
+        self.SendScintilla(2722, 0, "\u2022\u2022\u2022".encode("utf-8"))   # SCI_SETDEFAULTFOLDDISPLAYTEXT
+        self.SendScintilla(2701, 1)                              # SCI_FOLDDISPLAYTEXTSETSTYLE = standard (filled badge)
+        self.SendScintilla(2051, 39, 0x2A2827)                   # STYLE_FOLDDISPLAYTEXT fore (dark dots)
+        self.SendScintilla(2052, 39, 0x74DBE6)                   # back #E6DB74 (yellow badge)
         self.SendScintilla(2663, 5)                              # SCI_SETAUTOMATICFOLD: show|change (clicks handled in _on_margin_click)
 
     def restyle(self):
@@ -1013,12 +1013,34 @@ class CodeEditor(QsciScintilla):
                     self.toggle_fold_line(line)
                     ev.accept()
                     return
+        elif ev.button() == Qt.MouseButton.LeftButton and self._click_on_fold_badge(ev):
+            ev.accept()
+            return
         super().mousePressEvent(ev)
 
-    FOLD_BADGE = "\u2026".encode("utf-8")
+    def _click_on_fold_badge(self, ev):
+        """Clicking the yellow badge of a collapsed block unfolds it."""
+        x, y = int(ev.position().x()), int(ev.position().y())
+        pos = self.SendScintilla(2022, x, y)           # SCI_POSITIONFROMPOINT
+        if pos < 0:
+            return False
+        line = self.SendScintilla(2166, pos)
+        if not (self.SendScintilla(2223, line) & 0x2000) or self.SendScintilla(2230, line):
+            return False                                # not a collapsed header
+        end_x = self.SendScintilla(2164, self.SendScintilla(2136, line))   # POINTXFROMPOSITION(line end)
+        if end_x <= x <= end_x + self.fontMetrics().horizontalAdvance("M") * 6:
+            self.SendScintilla(2231, line)
+            return True
+        return False
+
+    FOLD_BADGE = " \u2022\u2022\u2022 ".encode("utf-8")
 
     def toggle_fold_line(self, line):
         """Fold/unfold one block; folding also sets the yellow "..." badge text."""
+        if not (self.SendScintilla(2223, line) & 0x2000):
+            line = self.SendScintilla(2225, line)       # SCI_GETFOLDPARENT
+            if line < 0:
+                return
         if self.SendScintilla(2230, line):          # expanded -> collapse with badge
             self.SendScintilla(2700, line, self.FOLD_BADGE)   # SCI_TOGGLEFOLDSHOWTEXT
         else:
