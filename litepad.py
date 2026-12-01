@@ -1032,8 +1032,8 @@ class CodeEditor(QsciScintilla):
     WORD_INDICATOR = 10
 
     def _init_highlight_indicators(self):
-        for ind, style, color, alpha in ((self.TAG_INDICATOR, 1, 0xF8F8F2, 255), (self.WORD_INDICATOR, 7, 0x74E6E6, 200)):
-            self.SendScintilla(2080, ind, style)       # SCI_INDICSETSTYLE (1=UNDERLINE, 7=ROUNDBOX)
+        for ind, style, color, alpha in ((self.TAG_INDICATOR, 10, 0xF8F8F2, 255), (self.WORD_INDICATOR, 7, 0x74E6E6, 200)):
+            self.SendScintilla(2080, ind, style)       # SCI_INDICSETSTYLE (10=DOTS, 7=ROUNDBOX; 1 is a squiggle, 4 a strike-through)
             self.SendScintilla(2082, ind, color)       # SCI_INDICSETFORE
             self.SendScintilla(2523, ind, alpha if ind == self.TAG_INDICATOR else 70)   # SETALPHA
             self.SendScintilla(2558, ind, 70)          # SCI_INDICSETOUTLINEALPHA
