@@ -452,3 +452,13 @@ def test_bracket_underline_not_for_angle_brackets():
     assert ed._bracket_pair_at_cursor() is None          # '<' never matched
     ed.setCursorPosition(0, 4); ed.update_highlights()
     assert ed._bracket_pair_at_cursor() == (3, 5)
+
+
+def test_bracket_matcher_survives_non_ascii_text():
+    import litepad
+    from PyQt6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    w = litepad.LitePadApp(); ed = w.current_editor()
+    ed.setText("é(ü) বাংলা •"); ed.set_language_manual("php")
+    for col in range(0, 12):
+        ed.setCursorPosition(0, col); ed.update_highlights(); ed.jump_to_matching_bracket()

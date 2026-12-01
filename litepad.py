@@ -958,7 +958,7 @@ class CodeEditor(QsciScintilla):
     def jump_to_matching_bracket(self):
         pos = self.SendScintilla(2008)
         for p in (pos, pos - 1):
-            if p >= 0 and self.SendScintilla(2007, p) in b"()[]{}":
+            if p >= 0 and (self.SendScintilla(2007, p) & 0xFF) in b"()[]{}":
                 m = self.SendScintilla(2353, p, 0)  # SCI_BRACEMATCH
                 if m >= 0:
                     self.SendScintilla(2025, m)  # SCI_GOTOPOS
@@ -1089,7 +1089,7 @@ class CodeEditor(QsciScintilla):
         for p in (pos - 1, pos):
             if p < 0:
                 continue
-            ch = self.SendScintilla(2007, p)            # SCI_GETCHARAT
+            ch = self.SendScintilla(2007, p) & 0xFF     # SCI_GETCHARAT is signed: non-ASCII bytes are negative
             if ch in b"()[]{}":
                 m = self.SendScintilla(2353, p, 0)      # SCI_BRACEMATCH
                 if m >= 0:
