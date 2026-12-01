@@ -54,6 +54,7 @@ Last updated: 2026-12-01 (full audit: drag and drop, HTML colours, file safety, 
 4. MSIX package + WACK test + Partner Center submission.
 
 ## Changelog (newest first, one line each)
+- 2026-12-01: Removed QScintilla brace-matching box (it boxed the < and > of tags). Own matcher: ()[]{} get a thin underline (BRACKET_INDICATOR 11 in update_highlights); < > never matched; Ctrl+M only jumps for ()[]{}. Headless render only.
 - 2026-12-01: Indent guides dimmed (setLexer reset STYLE_INDENTGUIDE 37 to white; now set in style_gutter). Standalone .js: function/var/let/const/class now italic cyan like Sublime. KNOWN GAP: JS inside .php/.html still uses one JS keyword set (QScintilla HTML lexer), so those words stay pink; function names are not green and params not orange (needs semantic tokenizer). Headless render only.
 - 2026-12-01: Fold badge is now a filled yellow block with three dots (style 1 standard, STYLE_FOLDDISPLAYTEXT yellow back/dark fore) and clicking the badge unfolds (CodeEditor._click_on_fold_badge). Checked in headless render only.
 - 2026-12-01: Matching-tag highlight is now a dotted underline under the tag name (Scintilla indicator style 10; style 1 is a wavy squiggle, 4 is strike-through). Checked in headless render only.

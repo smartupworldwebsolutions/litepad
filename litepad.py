@@ -321,7 +321,7 @@ class CodeEditor(QsciScintilla):
         self.setIndentationGuides(True)
         self.setIndentationGuidesForegroundColor(QColor("#3B3A32"))
         self.setIndentationGuidesBackgroundColor(bg)
-        self.setBraceMatching(QsciScintilla.BraceMatch.SloppyBraceMatch)
+        self.setBraceMatching(QsciScintilla.BraceMatch.NoBraceMatch)  # own matcher: only ()[]{}, never < > (see update_highlights)
         self.setMatchedBraceBackgroundColor(QColor("#3E3D32"))
         self.setMatchedBraceForegroundColor(QColor("#E6DB74"))
         self.setUnmatchedBraceBackgroundColor(QColor("#272822"))
@@ -958,7 +958,7 @@ class CodeEditor(QsciScintilla):
     def jump_to_matching_bracket(self):
         pos = self.SendScintilla(2008)
         for p in (pos, pos - 1):
-            if p >= 0:
+            if p >= 0 and self.SendScintilla(2007, p) in b"()[]{}":
                 m = self.SendScintilla(2353, p, 0)  # SCI_BRACEMATCH
                 if m >= 0:
                     self.SendScintilla(2025, m)  # SCI_GOTOPOS
@@ -1054,6 +1054,7 @@ class CodeEditor(QsciScintilla):
 
     # ---- highlights: matching tag + other copies of the selected word ----
     TAG_INDICATOR = 9
+    BRACKET_INDICATOR = 11
     WORD_INDICATOR = 10
 
     def _init_highlight_indicators(self):
@@ -1062,6 +1063,8 @@ class CodeEditor(QsciScintilla):
             self.SendScintilla(2082, ind, color)       # SCI_INDICSETFORE
             self.SendScintilla(2523, ind, alpha if ind == self.TAG_INDICATOR else 70)   # SETALPHA
             self.SendScintilla(2558, ind, 70)          # SCI_INDICSETOUTLINEALPHA
+        self.SendScintilla(2080, self.BRACKET_INDICATOR, 0)    # INDIC_PLAIN underline
+        self.SendScintilla(2082, self.BRACKET_INDICATOR, 0xF8F8F2)
         self.cursorPositionChanged.connect(self._schedule_highlights)
         self.selectionChanged.connect(self._schedule_highlights)
         self._hl_timer = QTimer(self)
@@ -1081,12 +1084,30 @@ class CodeEditor(QsciScintilla):
         self.SendScintilla(2500, ind)
         self.SendScintilla(2504, start, end - start)  # SCI_INDICATORFILLRANGE
 
+    def _bracket_pair_at_cursor(self):
+        pos = self.SendScintilla(2008)
+        for p in (pos - 1, pos):
+            if p < 0:
+                continue
+            ch = self.SendScintilla(2007, p)            # SCI_GETCHARAT
+            if ch in b"()[]{}":
+                m = self.SendScintilla(2353, p, 0)      # SCI_BRACEMATCH
+                if m >= 0:
+                    return p, m
+        return None
+
     def update_highlights(self):
         self._clear_indicator(self.TAG_INDICATOR)
         self._clear_indicator(self.WORD_INDICATOR)
+        self._clear_indicator(self.BRACKET_INDICATOR)
         length = self.SendScintilla(2006)
         if length > 400000 or length == 0:
             return
+        if not self.hasSelectedText():
+            bp = self._bracket_pair_at_cursor()
+            if bp:
+                for p in bp:
+                    self._fill(self.BRACKET_INDICATOR, p, p + 1)
         data = None
         if self.current_lang in ("html", "php", "xml") and not self.hasSelectedText():
             data = self.text().encode("utf-8")

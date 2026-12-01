@@ -440,3 +440,15 @@ def test_fold_badge_click_unfolds():
     ex = ed.SendScintilla(2164, ed.SendScintilla(2136, 0))
     QTest.mouseClick(ed.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(ex + 12, 10))
     assert ed.SendScintilla(2230, 0) == 1
+
+
+def test_bracket_underline_not_for_angle_brackets():
+    import litepad
+    from PyQt6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    w = litepad.LitePadApp(); ed = w.current_editor()
+    ed.setText("<a (b)>"); ed.set_language_manual("html")
+    ed.setCursorPosition(0, 1); ed.update_highlights()
+    assert ed._bracket_pair_at_cursor() is None          # '<' never matched
+    ed.setCursorPosition(0, 4); ed.update_highlights()
+    assert ed._bracket_pair_at_cursor() == (3, 5)
