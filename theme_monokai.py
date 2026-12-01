@@ -47,13 +47,18 @@ class MonokaiHTMLLexer(QsciLexerHTML):
         return super().keywords(kwset)
 
 
+# Sublime Monokai draws these in italic cyan (storage), not pink like other keywords.
+JS_STORAGE_WORDS = {"function", "var", "let", "const", "class"}
+
+
 class MonokaiJavaScriptLexer(QsciLexerJavaScript):
     def keywords(self, kwset):
         if kwset == 1:
             base = super().keywords(1) or ""
-            return base + " let const async await of yield static get set from as null undefined true false"
+            words = (base + " async await of yield static get set from as null undefined true false").split()
+            return " ".join(w for w in words if w not in JS_STORAGE_WORDS)
         if kwset == 2:
-            return ("console document window Math JSON Object Array String Number Boolean Date RegExp "
+            return (" ".join(sorted(JS_STORAGE_WORDS)) + " console document window Math JSON Object Array String Number Boolean Date RegExp "
                     "Promise Map Set Symbol Error localStorage sessionStorage navigator location "
                     "fetch setTimeout setInterval parseInt parseFloat this self globalThis require module exports")
         return super().keywords(kwset)

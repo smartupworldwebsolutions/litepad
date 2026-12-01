@@ -448,6 +448,9 @@ class CodeEditor(QsciScintilla):
         self.SendScintilla(2701, 1)                              # SCI_FOLDDISPLAYTEXTSETSTYLE = standard (filled badge)
         self.SendScintilla(2051, 39, 0x2A2827)                   # STYLE_FOLDDISPLAYTEXT fore (dark dots)
         self.SendScintilla(2052, 39, 0x74DBE6)                   # back #E6DB74 (yellow badge)
+        # indent guides: setLexer resets style 37, so re-dim them here (BGR ints)
+        self.SendScintilla(2051, 37, 0x3F4041)                   # STYLE_INDENTGUIDE fore #41403F
+        self.SendScintilla(2052, 37, 0x222827)                   # back = editor bg #272822
         self.SendScintilla(2663, 5)                              # SCI_SETAUTOMATICFOLD: show|change (clicks handled in _on_margin_click)
 
     def restyle(self):
