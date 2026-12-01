@@ -42,7 +42,7 @@ from git_gutter import compute_git_diff_markers
 from project_search import ProjectSearchPanel
 from image_editor import ImageEditorContainer, is_image_file
 
-__version__ = "1.0.1"
+__version__ = "1.1.0"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = user_data_dir()
