@@ -3,7 +3,7 @@
 Start with `../../AI_GUIDE.md` (rules, traps, how to maintain this blueprint), then `../../STATUS.md`.
 
 This index only points to the sections. Each section is complete on its own: read the FULL section for the area you will touch, then the real code.
-Sections 01, 03, 05, 06, 09 and 10 last checked against code on 2026-11-28 (b09ea1a plus the minimap-sync / storage / hover-popup commit). Section 04 at 276bfb7 and sections 02, 07, 08 at b5460df still match.
+Section 07 last checked 2026-12-03. Sections 01, 03, 05, 06, 09 and 10 last checked against code on 2026-11-28 (b09ea1a plus the minimap-sync / storage / hover-popup commit). Section 04 at 276bfb7 and sections 02, 07, 08 at b5460df still match.
 
 | # | Section | Files | Read when you touch |
 |---|---------|-------|---------------------|
@@ -13,7 +13,7 @@ Sections 01, 03, 05, 06, 09 and 10 last checked against code on 2026-11-28 (b09e
 | 04 | [Code tools](04-code-tools.md) | `linter.py`, `formatter.py`, `git_gutter.py` | error panel, Format Code, git markers |
 | 05 | [Navigation and search](05-navigation-search.md) | `sidebar_widget.py`, `buffer_index.py`, `project_search.py`, `QuickPalette` | file tree, Ctrl+P/R/F12, find in files |
 | 06 | [UI extras](06-ui-extras.md) | `settings_dialog.py`, `minimap.py` | preferences, hotkey editor, minimap |
-| 07 | [Image editor](07-image-editor.md) | `image_editor.py` | image tabs |
+| 07 | [Image editor](07-image-editor.md) | `image_editor.py`, `image_toolbox.py`, `image_menus.py` | image tabs, image menus, tool column |
 | 08 | [Plugins](08-plugins.md) | `plugin_loader.py`, `Packages/` | extending the app |
 | 09 | [Store release](09-store-release.md) | (plan; no code yet) | packaging, Store submission, file locations |
 | 10 | [Testing and workflow](10-testing-workflow.md) | `tests/` | running tests, manual checklist, commit/push routine |

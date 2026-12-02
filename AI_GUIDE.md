@@ -41,7 +41,9 @@ Repo: `github.com/smartupworldwebsolutions/litepad`, branch `main` (GitHub is th
 | `tools/make_store_assets.py` | Regenerates icon + all Microsoft Store images from `assets/icon-master-2048.png` (blueprint 09) |
 | `storage.py` | `user_data_dir()` and atomic JSON writes (use for every file in `DATA_DIR`) |
 | `sidebar_widget.py` | Lazy folder tree |
-| `image_editor.py` | Image tab (`ImageEditorContainer`) |
+| `image_editor.py` | Image tab (`ImageEditorContainer`, `PaintCanvas`, dialogs) |
+| `image_toolbox.py` | Left tool column, fg/bg swatch, vector tool icons |
+| `image_menus.py` | Image / Layer / Select / Filter menus shown only on image tabs |
 | `buffer_index.py`, `project_search.py` | Project index, Goto, find in files |
 | `formatter.py`, `git_gutter.py`, `settings_dialog.py`, `theme_monokai.py`, `plugin_loader.py` | Format, git markers, preferences, theme, plugins |
 | `tests/` | pytest suite (linter + per-editor state) and `tests/samples/` for manual checks |

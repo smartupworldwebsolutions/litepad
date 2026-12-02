@@ -1,5 +1,7 @@
 import math
 import os
+import struct
+from collections import Counter
 from PyQt6.QtCore import Qt, QEvent, QPoint, QPointF, QRect, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QBrush,
@@ -17,12 +19,14 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QColorDialog,
     QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QGridLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -31,13 +35,17 @@ from PyQt6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QRadioButton,
     QScrollArea,
     QToolTip,
     QSlider,
     QSpinBox,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
+
+from image_toolbox import TOOL_INFO, ToolBox, tool_icon  # noqa: E402
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".ico"}
 
@@ -51,7 +59,7 @@ def is_image_file(path):
 class ResizeDialog(QDialog):
     def __init__(self, width, height, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Resize Image")
+        self.setWindowTitle("Image Size")
         self.ratio = width / max(1, height)
         self._updating = False
         self._last_pct = 100
@@ -149,11 +157,108 @@ class AdjustDialog(QDialog):
         return self.bright.value(), self.contrast.value()
 
 
+class CanvasSizeDialog(QDialog):
+    """Photoshop-style Canvas Size: new width/height, 3x3 anchor, colour of the new area."""
+
+    ANCHORS = [(0, 0), (0.5, 0), (1, 0), (0, 0.5), (0.5, 0.5), (1, 0.5), (0, 1), (0.5, 1), (1, 1)]
+    ARROWS = ["\u2196", "\u2191", "\u2197", "\u2190", "\u25cf", "\u2192", "\u2199", "\u2193", "\u2198"]
+
+    def __init__(self, width, height, bg_color, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Canvas Size")
+        self._bg = QColor(bg_color)
+        layout = QVBoxLayout(self)
+        cur = QLabel(f"Current size: {width} x {height} px")
+        layout.addWidget(cur)
+        form = QFormLayout()
+        self.spin_w = QSpinBox()
+        self.spin_w.setRange(1, 16000)
+        self.spin_w.setValue(width)
+        self.spin_h = QSpinBox()
+        self.spin_h.setRange(1, 16000)
+        self.spin_h.setValue(height)
+        form.addRow("Width (px):", self.spin_w)
+        form.addRow("Height (px):", self.spin_h)
+        layout.addLayout(form)
+
+        layout.addWidget(QLabel("Anchor (where the old image sits):"))
+        grid = QGridLayout()
+        grid.setSpacing(2)
+        self._group = QButtonGroup(self)
+        self._group.setExclusive(True)
+        for i, arrow in enumerate(self.ARROWS):
+            b = QToolButton()
+            b.setText(arrow)
+            b.setCheckable(True)
+            b.setFixedSize(34, 34)
+            b.setChecked(i == 4)
+            self._group.addButton(b, i)
+            grid.addWidget(b, i // 3, i % 3)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addLayout(grid)
+        row.addStretch(1)
+        layout.addLayout(row)
+
+        form2 = QFormLayout()
+        self.combo_fill = QComboBox()
+        self.combo_fill.addItems(["Background color", "Transparent", "White", "Black"])
+        form2.addRow("Extension color:", self.combo_fill)
+        layout.addLayout(form2)
+
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        layout.addWidget(btns)
+
+    def anchor(self):
+        return self.ANCHORS[max(0, self._group.checkedId())]
+
+    def fill_color(self):
+        """QColor for the new area on the Background layer, or None for transparent."""
+        t = self.combo_fill.currentText()
+        if t == "Transparent":
+            return None
+        if t == "White":
+            return QColor("#FFFFFF")
+        if t == "Black":
+            return QColor("#000000")
+        return QColor(self._bg)
+
+
+class TrimDialog(QDialog):
+    """Photoshop-style Trim: cut away borders of one colour (or transparent)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Trim")
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("Trim away borders based on:"))
+        self.r_transparent = QRadioButton("Transparent Pixels")
+        self.r_topleft = QRadioButton("Top Left Pixel Color")
+        self.r_bottomright = QRadioButton("Bottom Right Pixel Color")
+        self.r_transparent.setChecked(True)
+        for r in (self.r_transparent, self.r_topleft, self.r_bottomright):
+            layout.addWidget(r)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        layout.addWidget(btns)
+
+    def mode(self):
+        if self.r_topleft.isChecked():
+            return "topleft"
+        if self.r_bottomright.isChecked():
+            return "bottomright"
+        return "transparent"
+
+
 class PaintCanvas(QWidget):
     layers_changed = pyqtSignal()
     modified_changed = pyqtSignal(bool)
     status_changed = pyqtSignal(str)
     color_picked = pyqtSignal(QColor)
+    pan_requested = pyqtSignal(int, int)
 
     def __init__(self, image_path, parent=None):
         super().__init__(parent)
@@ -170,12 +275,15 @@ class PaintCanvas(QWidget):
 
         self.tool = "brush"
         self.pen_color = QColor("#F92672")
+        self.bg_color = QColor("#FFFFFF")
         self.pen_size = 4
         self.fill_shapes = False
         self.zoom = 1.0
         self.modified = False
 
         self._drawing = False
+        self._panning = False
+        self._pan_last = QPoint()
         self._start_pt = QPoint()
         self._last_pt = QPoint()
         self._preview_rect = QRect()
@@ -215,6 +323,8 @@ class PaintCanvas(QWidget):
     def update_cursor(self):
         if self._crop_mode or self._xform_active:
             self.setCursor(Qt.CursorShape.CrossCursor)
+        elif self.tool == "hand":
+            self.setCursor(Qt.CursorShape.ClosedHandCursor if self._panning else Qt.CursorShape.OpenHandCursor)
         elif self.tool == "move":
             self.setCursor(Qt.CursorShape.ClosedHandCursor if self._move_drag else Qt.CursorShape.OpenHandCursor)
         elif self.tool == "text":
@@ -402,6 +512,138 @@ class PaintCanvas(QWidget):
                 self.composite_layers()
                 self._mark_modified(True)
 
+    def canvas_size(self, new_w, new_h, anchor=(0.5, 0.5), fill=None):
+        """Change the canvas without scaling. Smaller = crop, larger = new area.
+        `fill` colours the new area of the bottom layer (None = transparent)."""
+        new_w, new_h = int(new_w), int(new_h)
+        old_w, old_h = self.image.width(), self.image.height()
+        if new_w < 1 or new_h < 1 or (new_w == old_w and new_h == old_h):
+            return False
+        self.cancel_transform()
+        self._push_undo()
+        ox = int(round((new_w - old_w) * anchor[0]))
+        oy = int(round((new_h - old_h) * anchor[1]))
+        for i, lyr in enumerate(self.layers):
+            out = QImage(new_w, new_h, QImage.Format.Format_ARGB32)
+            out.fill(QColor(fill) if (i == 0 and fill is not None) else Qt.GlobalColor.transparent)
+            p = QPainter(out)
+            p.drawImage(ox, oy, lyr["image"])
+            p.end()
+            lyr["image"] = out
+        self._selection_rect = QRect()
+        self.composite_layers()
+        self._mark_modified(True)
+        return True
+
+    def open_canvas_size_dialog(self):
+        dlg = CanvasSizeDialog(self.image.width(), self.image.height(), self.bg_color, self)
+        if dlg.exec():
+            self.canvas_size(dlg.spin_w.value(), dlg.spin_h.value(), dlg.anchor(), dlg.fill_color())
+
+    @staticmethod
+    def _diff_span(img, ref_bytes):
+        """First and last row of `img` that differ from a row made only of `ref_bytes` (-1,-1 if none)."""
+        img = img.convertToFormat(QImage.Format.Format_ARGB32)
+        w, h, bpl = img.width(), img.height(), img.bytesPerLine()
+        ptr = img.constBits()
+        ptr.setsize(h * bpl)
+        buf = bytes(ptr)
+        ref = ref_bytes * w
+        n = w * 4
+        first = last = -1
+        for y in range(h):
+            if buf[y * bpl:y * bpl + n] != ref:
+                first = y
+                break
+        if first < 0:
+            return -1, -1
+        for y in range(h - 1, first - 1, -1):
+            if buf[y * bpl:y * bpl + n] != ref:
+                last = y
+                break
+        return first, last
+
+    def _trim_rect(self, mode):
+        img = self.image.convertToFormat(QImage.Format.Format_ARGB32)
+        if mode == "transparent":
+            return self._non_transparent_rect(img)
+        pt = (0, 0) if mode == "topleft" else (img.width() - 1, img.height() - 1)
+        ref = struct.pack("<I", img.pixel(*pt) & 0xFFFFFFFF)
+        y0, y1 = self._diff_span(img, ref)
+        if y0 < 0:
+            return QRect()
+        x0, x1 = self._diff_span(img.transformed(QTransform().rotate(90)), ref)
+        if x0 < 0:
+            return QRect()
+        return QRect(x0, y0, x1 - x0 + 1, y1 - y0 + 1)
+
+    def trim(self, mode="transparent"):
+        """Cut away the border (transparent pixels, or the colour of the top-left / bottom-right pixel)."""
+        self.cancel_transform()
+        r = self._trim_rect(mode)
+        if r.isNull() or r == self.image.rect():
+            self.status_changed.emit("Trim: nothing to trim")
+            return False
+        self._push_undo()
+        for lyr in self.layers:
+            lyr["image"] = lyr["image"].copy(r)
+        self._selection_rect = QRect()
+        self.composite_layers()
+        self._mark_modified(True)
+        return True
+
+    def open_trim_dialog(self):
+        dlg = TrimDialog(self)
+        if dlg.exec():
+            self.trim(dlg.mode())
+
+    def _channel_range(self, samples, clip=0.005):
+        """Low/high level of a byte sample after ignoring `clip` of the darkest/brightest pixels."""
+        hist = Counter(samples)
+        total = len(samples)
+        if not total:
+            return 0, 255
+        cut = total * clip
+        acc, lo = 0, 0
+        for v in range(256):
+            acc += hist.get(v, 0)
+            if acc > cut:
+                lo = v
+                break
+        acc, hi = 0, 255
+        for v in range(255, -1, -1):
+            acc += hist.get(v, 0)
+            if acc > cut:
+                hi = v
+                break
+        return lo, hi
+
+    @staticmethod
+    def _stretch_lut(lo, hi):
+        if hi - lo < 2:
+            return list(range(256))
+        return [max(0, min(255, int(round((v - lo) * 255.0 / (hi - lo))))) for v in range(256)]
+
+    def _rgb_samples(self):
+        tgt = self._active_target_image().convertToFormat(QImage.Format.Format_ARGB32)
+        n = tgt.sizeInBytes()
+        buf = tgt.constBits().asstring(n)
+        step = max(1, (n // 4) // 400000)
+        return [buf[ch::4][::step] for ch in (2, 1, 0)]  # R, G, B
+
+    def auto_tone(self):
+        """Stretch each colour channel separately to the full range (also fixes colour casts)."""
+        r, g, b = self._rgb_samples()
+        luts = [self._stretch_lut(*self._channel_range(c)) for c in (r, g, b)]
+        self._apply_luts(*luts)
+
+    def auto_contrast(self):
+        """Stretch all channels by the same amount (no colour shift)."""
+        r, g, b = self._rgb_samples()
+        lo, hi = self._channel_range(bytes(r) + bytes(g) + bytes(b))
+        lut = self._stretch_lut(lo, hi)
+        self._apply_luts(lut, lut, lut)
+
     def apply_grayscale(self):
         self.cancel_transform()
         self._push_undo()
@@ -422,15 +664,18 @@ class PaintCanvas(QWidget):
         self._mark_modified(True)
 
     def _apply_lut(self, lut_rgb):
-        """Apply a 256-entry lookup table to R,G,B of the active layer (alpha untouched, fast)."""
+        """Apply one 256-entry lookup table to R,G,B of the active layer."""
+        self._apply_luts(lut_rgb, lut_rgb, lut_rgb)
+
+    def _apply_luts(self, lut_r, lut_g, lut_b):
+        """Apply a lookup table per channel to the active layer (alpha untouched, fast)."""
         self.cancel_transform()
         self._push_undo()
         tgt = self._active_target_image().convertToFormat(QImage.Format.Format_ARGB32)
         n = tgt.sizeInBytes()
         buf = bytearray(tgt.constBits().asstring(n))
-        table = bytes(lut_rgb)
-        for ch in range(3):  # BGRA byte order: 0=B 1=G 2=R
-            buf[ch::4] = bytes(buf[ch::4]).translate(table)
+        for ch, lut in ((0, lut_b), (1, lut_g), (2, lut_r)):  # BGRA byte order
+            buf[ch::4] = bytes(buf[ch::4]).translate(bytes(lut))
         out = QImage(bytes(buf), tgt.width(), tgt.height(), tgt.bytesPerLine(), QImage.Format.Format_ARGB32).copy()
         self.layers[self.active_layer_idx]["image"] = out
         self.composite_layers()
@@ -1150,6 +1395,17 @@ class PaintCanvas(QWidget):
             self._xform_orig_angle = self._xform_angle
             return
 
+        if self.tool == "hand":
+            self._panning = True
+            self._pan_last = event.globalPosition().toPoint()
+            self.update_cursor()
+            return
+
+        if self.tool == "zoom":
+            alt = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
+            self.set_zoom(self.zoom * (0.8 if alt else 1.25))
+            return
+
         if self.tool == "picker":
             self.pen_color = QColor(self.image.pixel(pt))
             self.color_picked.emit(self.pen_color)
@@ -1226,6 +1482,12 @@ class PaintCanvas(QWidget):
         pt = self._to_img_pt(event.position())
         pt_free = self._to_img_pt(event.position(), clamp=False)
         self._emit_status(pt)
+
+        if self._panning:
+            gp = event.globalPosition().toPoint()
+            self.pan_requested.emit(gp.x() - self._pan_last.x(), gp.y() - self._pan_last.y())
+            self._pan_last = gp
+            return
 
         if self.tool == "move" and self._move_drag:
             dx = pt_free.x() - self._move_origin.x()
@@ -1366,6 +1628,10 @@ class PaintCanvas(QWidget):
             self.update()
 
     def mouseReleaseEvent(self, event):
+        if self._panning and event.button() == Qt.MouseButton.LeftButton:
+            self._panning = False
+            self.update_cursor()
+            return
         if self._move_drag and event.button() == Qt.MouseButton.LeftButton:
             self._move_drag = False
             self._move_sel_mode = False
@@ -1548,13 +1814,6 @@ class ImageEditorContainer(QWidget):
     def __init__(self, file_path, parent=None):
         super().__init__(parent)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self._tip_timer = QTimer(self)
-        self._tip_timer.setSingleShot(True)
-        self._tip_timer.setInterval(1200)
-        self._tip_timer.timeout.connect(self._show_pending_tooltip)
-        self._pending_tip_widget = None
-        self._pending_tip_text = ""
-
         self.canvas = PaintCanvas(file_path, self)
         self.canvas.modified_changed.connect(self.modificationChanged.emit)
         self.canvas.color_picked.connect(self._set_color)
@@ -1578,13 +1837,20 @@ class ImageEditorContainer(QWidget):
         # Single-key tool shortcuts
         self._bind_shortcut("V", lambda: self._select_tool("move"))
         self._bind_shortcut("M", lambda: self._select_tool("select"))
-        self._bind_shortcut("B", lambda: self._select_tool("brush"))
+        self._bind_shortcut("B", lambda: self._select_tool(self.toolbox.current_tool_in_group_of("brush")))
+        self._bind_shortcut("Shift+B", lambda: self._select_tool(self.toolbox.cycle("brush")))
         self._bind_shortcut("P", lambda: self._select_tool("pencil"))
         self._bind_shortcut("E", lambda: self._select_tool("eraser"))
         self._bind_shortcut("G", lambda: self._select_tool("fill"))
         self._bind_shortcut("I", lambda: self._select_tool("picker"))
         self._bind_shortcut("T", lambda: self._select_tool("text"))
-        self._bind_shortcut("C", self.canvas.start_crop_mode)
+        self._bind_shortcut("C", lambda: self._select_tool("crop"))
+        self._bind_shortcut("U", lambda: self._select_tool(self.toolbox.current_tool_in_group_of("rect")))
+        self._bind_shortcut("Shift+U", lambda: self._select_tool(self.toolbox.cycle("rect")))
+        self._bind_shortcut("H", lambda: self._select_tool("hand"))
+        self._bind_shortcut("Z", lambda: self._select_tool("zoom"))
+        self._bind_shortcut("X", self._swap_colors)
+        self._bind_shortcut("D", self._reset_colors)
         self._bind_shortcut("[", lambda: self._adjust_size(-2))
         self._bind_shortcut("]", lambda: self._adjust_size(2))
 
@@ -1592,150 +1858,101 @@ class ImageEditorContainer(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        # Row 1: Drawing & Shape Tools
-        row1 = QWidget()
-        row1.setStyleSheet("background-color: #1E1F1C; border-bottom: 1px solid #2D2E2A;")
-        tb1 = QHBoxLayout(row1)
-        tb1.setContentsMargins(8, 4, 8, 4)
-        tb1.setSpacing(4)
+        # Options bar (one row; shows only what the active tool needs, like Photoshop)
+        bar = QWidget()
+        bar.setObjectName("optbar")
+        bar.setFixedHeight(36)
+        bar.setStyleSheet("QWidget#optbar { background-color: #1E1F1C; border-bottom: 1px solid #3E3D32; }")
+        ob = QHBoxLayout(bar)
+        ob.setContentsMargins(8, 3, 8, 3)
+        ob.setSpacing(8)
 
-        self.tool_buttons = {}
-        tools = [
-            ("move", "Move (V)", "Drag to move selected area or active layer"),
-            ("select", "Select (M)", "Rectangular selection marquee"),
-            ("brush", "Brush (B)", "Smooth freehand brush"),
-            ("pencil", "Pencil (P)", "1px crisp pixel pencil"),
-            ("line", "Line", "Straight line segment"),
-            ("arrow", "Arrow", "Directional arrow line"),
-            ("rect", "Rectangle", "Rectangle shape"),
-            ("roundrect", "Rounded Rect", "Rounded rectangle shape"),
-            ("ellipse", "Circle / Ellipse", "Ellipse or circle shape"),
-            ("text", "Text (T)", "Place text on canvas"),
-            ("fill", "Bucket Fill (G)", "Flood-fill contiguous area"),
-            ("eraser", "Eraser (E)", "Erase to transparent"),
-            ("picker", "Color Picker (I)", "Sample color from image"),
-        ]
-        for tid, label, desc in tools:
-            btn = QPushButton()
-            btn.setIcon(self._make_tool_icon(tid))
-            btn.setFixedSize(26, 26)
-            btn.setCheckable(True)
-            btn.setChecked(tid == "brush")
-            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            btn.setStyleSheet(
-                "QPushButton { background: #2D2E2A; color: #F8F8F2; padding: 2px; border-radius: 3px; }"
-                "QPushButton:checked { background: #A6E22E; color: #1E1F1C; }"
-                "QPushButton:hover { background: #3E3D32; }"
-            )
-            btn.clicked.connect(lambda checked=False, t=tid: self._select_tool(t))
-            self._attach_delayed_tooltip(btn, f"{label} — {desc}")
-            self.tool_buttons[tid] = btn
-            tb1.addWidget(btn)
+        self.tool_icon_lbl = QLabel()
+        self.tool_icon_lbl.setFixedSize(22, 22)
+        self.tool_icon_lbl.setStyleSheet("background: transparent;")
+        self.tool_name_lbl = QLabel("")
+        self.tool_name_lbl.setStyleSheet("background: transparent; color: #F8F8F2; font-size: 12px; font-weight: bold;")
+        ob.addWidget(self.tool_icon_lbl)
+        ob.addWidget(self.tool_name_lbl)
 
-        self.chk_fill = QCheckBox("Fill")
-        self.chk_fill.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.chk_fill.setStyleSheet("color: #CFCFC2; font-size: 11px; padding-left: 4px;")
-        self.chk_fill.toggled.connect(lambda v: setattr(self.canvas, "fill_shapes", v))
-        tb1.addWidget(self.chk_fill)
+        small_btn_css = (
+            "QPushButton { background: #2D2E2A; color: #F8F8F2; border: 1px solid #49483E; border-radius: 3px;"
+            " padding: 2px 9px; font-size: 11px; }"
+            "QPushButton:hover { background: #3E3D32; }"
+        )
 
+        self.size_lbl = QLabel("Size:")
+        self.size_lbl.setStyleSheet("background: transparent; color: #CFCFC2; font-size: 11px;")
+        ob.addWidget(self.size_lbl)
         self.size_spin = QSpinBox()
         self.size_spin.setRange(1, 80)
         self.size_spin.setValue(4)
-        self.size_spin.setSuffix("px")
+        self.size_spin.setSuffix(" px")
         self.size_spin.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.size_spin.setStyleSheet("background: #2D2E2A; color: #F8F8F2; border: 1px solid #49483E; padding: 2px 4px;")
         self.size_spin.valueChanged.connect(lambda v: setattr(self.canvas, "pen_size", v))
-        tb1.addWidget(self.size_spin)
+        ob.addWidget(self.size_spin)
 
-        tb1.addStretch(1)
-        layout.addWidget(row1)
+        self.chk_fill = QCheckBox("Fill shape")
+        self.chk_fill.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.chk_fill.setStyleSheet("background: transparent; color: #CFCFC2; font-size: 11px;")
+        self.chk_fill.toggled.connect(lambda v: setattr(self.canvas, "fill_shapes", v))
+        ob.addWidget(self.chk_fill)
 
-        # Row 2: Colors, Undo/Redo, Transforms, Adjustments & Zoom
-        row2 = QWidget()
-        row2.setStyleSheet("background-color: #1E1F1C; border-bottom: 1px solid #3E3D32;")
-        tb2 = QHBoxLayout(row2)
-        tb2.setContentsMargins(8, 4, 8, 4)
-        tb2.setSpacing(4)
+        self.btn_apply = QPushButton("\u2713 Apply  (Enter)")
+        self.btn_apply.setStyleSheet(small_btn_css.replace("#2D2E2A", "#4A6B1F"))
+        self.btn_apply.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_apply.clicked.connect(self._apply_pending)
+        self.btn_cancel = QPushButton("\u2715 Cancel  (Esc)")
+        self.btn_cancel.setStyleSheet(small_btn_css)
+        self.btn_cancel.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_cancel.clicked.connect(self._on_escape)
+        ob.addWidget(self.btn_apply)
+        ob.addWidget(self.btn_cancel)
 
-        for hex_col in ("#F92672", "#FD971F", "#E6DB74", "#A6E22E", "#66D9EF", "#AE81FF", "#FFFFFF", "#000000"):
-            sw = QPushButton("")
-            sw.setFixedSize(18, 18)
-            sw.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            sw.setStyleSheet(f"background-color: {hex_col}; border: 1px solid #666; border-radius: 2px;")
-            sw.clicked.connect(lambda checked=False, c=hex_col: self._set_color(QColor(c)))
-            tb2.addWidget(sw)
+        ob.addStretch(1)
 
-        self.color_btn = QPushButton("Color")
-        self.color_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.color_btn.setStyleSheet("background: #F92672; color: #FFFFFF; font-size: 11px; padding: 3px 8px; border-radius: 3px;")
-        self.color_btn.clicked.connect(self._pick_custom_color)
-        tb2.addWidget(self.color_btn)
-
-        actions = [
-            ("undo", "Undo (Ctrl+Z)", self.canvas.undo),
-            ("redo", "Redo (Ctrl+Shift+Z)", self.canvas.redo),
-            ("crop_box", "Crop Box (C) — Show adjustable crop frame", self.canvas.start_crop_mode),
-            ("apply_crop", "Apply Crop (Enter)", self.canvas.apply_crop),
-            ("cancel_crop", "Cancel Crop (Esc)", self.canvas.cancel_crop),
-            ("transform", "Free Transform (Ctrl+T) — Move, scale, rotate selection or layer", self.canvas.start_transform),
-            ("apply_xform", "Apply Transform (Enter)", self.canvas.apply_transform),
-            ("cancel_xform", "Cancel Transform (Esc)", self.canvas.cancel_transform),
-            ("resize", "Resize Image — Pixels or % scale", self.canvas.resize_image),
-            ("rot_l", "Rotate 90° Left", lambda: self.canvas.rotate(-90)),
-            ("rot_r", "Rotate 90° Right", lambda: self.canvas.rotate(90)),
-            ("flip_h", "Flip Horizontal", lambda: self.canvas.flip(True)),
-            ("flip_v", "Flip Vertical", lambda: self.canvas.flip(False)),
-            ("gray", "Grayscale", self.canvas.apply_grayscale),
-            ("invert", "Invert Colors", self.canvas.apply_invert),
-            ("adjust", "Brightness / Contrast...", self.canvas.open_adjust_dialog),
-            ("blur", "Blur (soft)", lambda: self.canvas.apply_blur(4)),
-            ("zoom_out", "Zoom Out (Ctrl+-)", lambda: self.canvas.set_zoom(self.canvas.zoom - 0.2)),
-            ("zoom_100", "Reset Zoom 100% (Ctrl+0)", lambda: self.canvas.set_zoom(1.0)),
-            ("zoom_in", "Zoom In (Ctrl+=)", lambda: self.canvas.set_zoom(self.canvas.zoom + 0.2)),
-            ("zoom_fit", "Fit to Window (Ctrl+9)", self._zoom_fit),
+        zoom_defs = [
+            ("\u2212", "Zoom Out (Ctrl+-)", lambda: self.canvas.set_zoom(self.canvas.zoom - 0.2)),
+            ("+", "Zoom In (Ctrl+=)", lambda: self.canvas.set_zoom(self.canvas.zoom + 0.2)),
+            ("Fit", "Fit on Screen (Ctrl+9)", self._zoom_fit),
+            ("100%", "Actual Pixels (Ctrl+0)", lambda: self.canvas.set_zoom(1.0)),
         ]
+        for txt, tip, fn in zoom_defs:
+            zb = QPushButton(txt)
+            zb.setToolTip(tip)
+            zb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            zb.setStyleSheet(small_btn_css)
+            zb.clicked.connect(fn)
+            ob.addWidget(zb)
 
-        def _add_sep():
-            sep = QWidget()
-            sep.setFixedSize(1, 18)
-            sep.setStyleSheet("background-color: #3E3D32; margin: 0 2px;")
-            tb2.addWidget(sep)
-
-        _add_sep()
-        self.action_buttons = {}
-        sep_before = {"crop_box", "resize", "gray", "zoom_out"}
-        for aid, tip, fn in actions:
-            if aid in sep_before:
-                _add_sep()
-            b = QPushButton()
-            b.setIcon(self._make_tool_icon(aid))
-            b.setFixedSize(26, 24)
-            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            b.setStyleSheet(
-                "QPushButton { background: #2D2E2A; color: #CFCFC2; padding: 2px; border-radius: 3px; }"
-                "QPushButton:hover { background: #3E3D32; }"
-                "QPushButton:disabled { background: #23241F; opacity: 0.35; }"
-            )
-            b.clicked.connect(fn)
-            self._attach_delayed_tooltip(b, tip)
-            self.action_buttons[aid] = b
-            tb2.addWidget(b)
-
-        tb2.addStretch(1)
         self.info_lbl = QLabel(f"{self.canvas.image.width()}x{self.canvas.image.height()}px  |  Zoom 100%")
         self.info_lbl.setMinimumWidth(215)
         self.info_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.info_lbl.setStyleSheet("color: #8F908A; font-size: 11px;")
+        self.info_lbl.setStyleSheet("background: transparent; color: #8F908A; font-size: 11px;")
         self.canvas.status_changed.connect(self.info_lbl.setText)
         self.canvas.status_changed.connect(lambda *_: self._update_toolbar_context())
         self.canvas.modified_changed.connect(lambda *_: self._update_toolbar_context())
-        tb2.addWidget(self.info_lbl)
+        ob.addWidget(self.info_lbl)
 
-        layout.addWidget(row2)
+        layout.addWidget(bar)
+
+        # Tool column (left) with the foreground / background swatch at the bottom
+        self.toolbox = ToolBox()
+        self.toolbox.tool_selected.connect(self._select_tool)
+        sw = self.toolbox.swatch
+        sw.fg_clicked.connect(self._pick_custom_color)
+        sw.bg_clicked.connect(self._pick_bg_color)
+        sw.swap_clicked.connect(self._swap_colors)
+        sw.reset_clicked.connect(self._reset_colors)
+        sw.set_colors(self.canvas.pen_color, self.canvas.bg_color)
+        self.canvas.pan_requested.connect(self._pan)
 
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
+
+        body.addWidget(self.toolbox)
 
         scroll = QScrollArea()
         self._scroll = scroll
@@ -1752,6 +1969,23 @@ class ImageEditorContainer(QWidget):
         l_lay = QVBoxLayout(self.layers_panel)
         l_lay.setContentsMargins(8, 8, 8, 8)
         l_lay.setSpacing(6)
+
+        sw_hdr = QLabel("SWATCHES")
+        sw_hdr.setStyleSheet("color: #75715E; font-weight: bold; font-size: 11px;")
+        l_lay.addWidget(sw_hdr)
+        sw_grid = QGridLayout()
+        sw_grid.setSpacing(3)
+        palette = ["#F92672", "#FD971F", "#E6DB74", "#A6E22E", "#66D9EF", "#AE81FF", "#FFFFFF", "#000000",
+                   "#C0392B", "#E67E22", "#F1C40F", "#27AE60", "#2980B9", "#8E44AD", "#808080", "#D6D6CE"]
+        for i, hex_col in enumerate(palette):
+            sb = QPushButton("")
+            sb.setFixedSize(18, 18)
+            sb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            sb.setToolTip(hex_col)
+            sb.setStyleSheet(f"background-color: {hex_col}; border: 1px solid #666; border-radius: 2px;")
+            sb.clicked.connect(lambda checked=False, c=hex_col: self._set_color(QColor(c)))
+            sw_grid.addWidget(sb, i // 8, i % 8)
+        l_lay.addLayout(sw_grid)
 
         l_hdr = QLabel("LAYERS")
         l_hdr.setStyleSheet("color: #75715E; font-weight: bold; font-size: 11px;")
@@ -1857,9 +2091,12 @@ class ImageEditorContainer(QWidget):
         self.canvas.redo()
 
     def _select_tool(self, tool_id):
-        self.canvas.tool = tool_id
-        for tid, btn in self.tool_buttons.items():
-            btn.setChecked(tid == tool_id)
+        if tool_id == "crop":
+            self.canvas.start_crop_mode()      # shows the crop frame; Enter applies, Esc cancels
+        else:
+            if self.canvas._crop_mode:
+                self.canvas.cancel_crop()
+            self.canvas.tool = tool_id
         self.canvas.update_cursor()
         self._update_toolbar_context()
 
@@ -1867,33 +2104,57 @@ class ImageEditorContainer(QWidget):
         tool = self.canvas.tool
         crop_on = bool(getattr(self.canvas, "_crop_mode", False))
         xform_on = bool(getattr(self.canvas, "_xform_active", False))
-
-        self.chk_fill.setVisible(tool in ("rect", "roundrect", "ellipse"))
-        self.size_spin.setVisible(tool in ("brush", "line", "arrow", "rect", "roundrect", "ellipse", "text", "eraser"))
-
-        ab = getattr(self, "action_buttons", {})
-        for k in ("apply_crop", "cancel_crop"):
-            if k in ab:
-                ab[k].setVisible(crop_on)
-        for k in ("apply_xform", "cancel_xform"):
-            if k in ab:
-                ab[k].setVisible(xform_on)
-        if "undo" in ab:
-            ab["undo"].setEnabled(len(getattr(self.canvas, "_undo_stack", [])) > 0)
-        if "redo" in ab:
-            ab["redo"].setEnabled(len(getattr(self.canvas, "_redo_stack", [])) > 0)
+        shown = "crop" if crop_on else tool
+        if shown != getattr(self, "_shown_tool", None):
+            self._shown_tool = shown
+            self.toolbox.set_active(shown)
+            name = TOOL_INFO.get(shown, (shown.title(), ""))[0]
+            self.tool_name_lbl.setText(name)
+            self.tool_icon_lbl.setPixmap(tool_icon(shown, 20).pixmap(20, 20))
+        busy = crop_on or xform_on
+        draws = tool in ("brush", "line", "arrow", "rect", "roundrect", "ellipse", "text", "eraser") and not busy
+        self.size_lbl.setVisible(draws)
+        self.size_spin.setVisible(draws)
+        self.chk_fill.setVisible(tool in ("rect", "roundrect", "ellipse") and not busy)
+        self.btn_apply.setVisible(busy)
+        self.btn_cancel.setVisible(busy)
         self.canvas.setFocus()
 
+    def _apply_pending(self):
+        if self.canvas._crop_mode:
+            self.canvas.apply_crop()
+        elif self.canvas._xform_active:
+            self.canvas.apply_transform()
+        self._update_toolbar_context()
+
+    def _pan(self, dx, dy):
+        h, v = self._scroll.horizontalScrollBar(), self._scroll.verticalScrollBar()
+        h.setValue(h.value() - dx)
+        v.setValue(v.value() - dy)
+
     def _set_color(self, color):
-        self.canvas.pen_color = color
-        self.color_btn.setStyleSheet(
-            f"background: {color.name()}; color: {'#000' if color.lightness() > 140 else '#FFF'}; font-size: 11px; padding: 3px 8px; border-radius: 3px;"
-        )
+        self.canvas.pen_color = QColor(color)
+        self.toolbox.swatch.set_colors(fg=color)
 
     def _pick_custom_color(self):
-        col = QColorDialog.getColor(self.canvas.pen_color, self, "Select Brush Color")
+        col = QColorDialog.getColor(self.canvas.pen_color, self, "Foreground Color")
         if col.isValid():
             self._set_color(col)
+
+    def _pick_bg_color(self):
+        col = QColorDialog.getColor(self.canvas.bg_color, self, "Background Color")
+        if col.isValid():
+            self.canvas.bg_color = QColor(col)
+            self.toolbox.swatch.set_colors(bg=col)
+
+    def _swap_colors(self):
+        fg, bg = QColor(self.canvas.pen_color), QColor(self.canvas.bg_color)
+        self.canvas.pen_color, self.canvas.bg_color = bg, fg
+        self.toolbox.swatch.set_colors(fg=bg, bg=fg)
+
+    def _reset_colors(self):
+        self.canvas.pen_color, self.canvas.bg_color = QColor("#000000"), QColor("#FFFFFF")
+        self.toolbox.swatch.set_colors(fg="#000000", bg="#FFFFFF")
 
     def layers(self):
         return self.canvas.layers
@@ -1994,162 +2255,3 @@ class ImageEditorContainer(QWidget):
 
     def _flatten_ui(self):
         self.canvas.flatten_layers()
-
-    def _attach_delayed_tooltip(self, widget, text):
-        widget.setProperty("delayed_tip", text)
-        widget.installEventFilter(self)
-
-    def _show_pending_tooltip(self):
-        w = self._pending_tip_widget
-        if w is not None and w.isVisible() and self._pending_tip_text:
-            pos = w.mapToGlobal(QPoint(0, w.height() + 4))
-            QToolTip.showText(pos, self._pending_tip_text, w)
-
-    def eventFilter(self, obj, event):
-        tip = obj.property("delayed_tip") if isinstance(obj, QWidget) else None
-        if tip:
-            if event.type() == QEvent.Type.Enter:
-                self._pending_tip_widget = obj
-                self._pending_tip_text = str(tip)
-                self._tip_timer.start()
-            elif event.type() in (QEvent.Type.Leave, QEvent.Type.MouseButtonPress):
-                self._tip_timer.stop()
-                if self._pending_tip_widget is obj:
-                    self._pending_tip_widget = None
-                QToolTip.hideText()
-        return super().eventFilter(obj, event)
-
-    def _make_tool_icon(self, kind):
-        pm = QImage(16, 16, QImage.Format.Format_ARGB32)
-        pm.fill(Qt.GlobalColor.transparent)
-        p = QPainter(pm)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(QPen(QColor("#F8F8F2"), 1.4))
-
-        if kind == "select":
-            p.setPen(QPen(QColor("#66D9EF"), 1.3, Qt.PenStyle.DashLine))
-            p.drawRect(2, 3, 12, 10)
-        elif kind == "brush":
-            p.drawLine(3, 13, 11, 5)
-            p.setBrush(QColor("#A6E22E"))
-            p.drawEllipse(9, 2, 5, 5)
-        elif kind == "pencil":
-            p.drawLine(3, 13, 13, 3)
-        elif kind == "line":
-            p.drawLine(3, 13, 13, 3)
-        elif kind == "arrow":
-            p.drawLine(2, 13, 13, 3)
-            p.drawLine(8, 3, 13, 3)
-            p.drawLine(13, 3, 13, 8)
-        elif kind == "rect":
-            p.drawRect(2, 3, 12, 10)
-        elif kind == "roundrect":
-            p.drawRoundedRect(2, 3, 12, 10, 3, 3)
-        elif kind == "ellipse":
-            p.drawEllipse(2, 3, 12, 10)
-        elif kind == "move":
-            p.drawLine(8, 2, 8, 14)
-            p.drawLine(2, 8, 14, 8)
-            p.drawLine(8, 2, 6, 4)
-            p.drawLine(8, 2, 10, 4)
-            p.drawLine(8, 14, 6, 12)
-            p.drawLine(8, 14, 10, 12)
-            p.drawLine(2, 8, 4, 6)
-            p.drawLine(2, 8, 4, 10)
-            p.drawLine(14, 8, 12, 6)
-            p.drawLine(14, 8, 12, 10)
-        elif kind == "text":
-            p.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
-            p.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, "T")
-        elif kind == "fill":
-            p.drawRect(3, 6, 8, 7)
-            p.drawLine(12, 10, 12, 14)
-        elif kind == "eraser":
-            p.setBrush(QColor("#F92672"))
-            p.drawPolygon(QPolygonF([QPointF(3, 11), QPointF(9, 4), QPointF(13, 8), QPointF(7, 13)]))
-        elif kind == "picker":
-            p.drawLine(4, 12, 12, 4)
-            p.drawEllipse(10, 2, 4, 4)
-        elif kind == "undo":
-            p.drawArc(3, 5, 10, 8, 0, 180 * 16)
-            p.drawLine(3, 9, 6, 6)
-        elif kind == "redo":
-            p.drawArc(3, 5, 10, 8, 0, 180 * 16)
-            p.drawLine(13, 9, 10, 6)
-        elif kind == "crop_box":
-            p.setPen(QPen(QColor("#A6E22E"), 1.4))
-            p.drawRect(3, 3, 10, 10)
-        elif kind == "apply_crop":
-            p.setPen(QPen(QColor("#A6E22E"), 1.8))
-            p.drawLine(3, 8, 7, 12)
-            p.drawLine(7, 12, 13, 4)
-        elif kind == "transform":
-            p.setPen(QPen(QColor("#66D9EF"), 1.4, Qt.PenStyle.DashLine))
-            p.drawRect(3, 3, 10, 10)
-            p.setPen(QPen(QColor("#FD971F"), 1.5))
-            p.drawEllipse(11, 1, 4, 4)
-        elif kind == "apply_xform":
-            p.setPen(QPen(QColor("#66D9EF"), 1.8))
-            p.drawLine(3, 8, 7, 12)
-            p.drawLine(7, 12, 13, 4)
-        elif kind == "cancel_xform":
-            p.setPen(QPen(QColor("#F92672"), 1.8))
-            p.drawLine(4, 4, 12, 12)
-            p.drawLine(12, 4, 4, 12)
-        elif kind == "cancel_crop":
-            p.setPen(QPen(QColor("#F92672"), 1.8))
-            p.drawLine(4, 4, 12, 12)
-            p.drawLine(12, 4, 4, 12)
-        elif kind == "resize":
-            p.drawRect(2, 4, 7, 7)
-            p.drawRect(7, 2, 7, 7)
-        elif kind == "rot_l":
-            p.drawArc(3, 3, 10, 10, 30 * 16, 260 * 16)
-        elif kind == "rot_r":
-            p.drawArc(3, 3, 10, 10, -30 * 16, -260 * 16)
-        elif kind == "flip_h":
-            p.drawLine(8, 2, 8, 14)
-            p.drawLine(3, 8, 6, 6)
-            p.drawLine(13, 8, 10, 6)
-        elif kind == "flip_v":
-            p.drawLine(2, 8, 14, 8)
-            p.drawLine(8, 3, 6, 6)
-            p.drawLine(8, 13, 6, 10)
-        elif kind == "gray":
-            p.fillRect(3, 3, 5, 10, QColor("#CCCCCC"))
-            p.fillRect(8, 3, 5, 10, QColor("#666666"))
-        elif kind == "invert":
-            p.drawEllipse(3, 3, 10, 10)
-            p.drawLine(8, 3, 8, 13)
-        elif kind == "adjust":
-            p.drawEllipse(3, 3, 10, 10)
-            p.setBrush(QColor("#F8F8F2"))
-            p.drawPie(3, 3, 10, 10, 90 * 16, 180 * 16)
-        elif kind == "blur":
-            p.setPen(Qt.PenStyle.NoPen)
-            for r, a in ((6, 60), (4, 110), (2, 200)):
-                c = QColor("#66D9EF"); c.setAlpha(a)
-                p.setBrush(c)
-                p.drawEllipse(8 - r, 8 - r, 2 * r, 2 * r)
-        elif kind == "zoom_fit":
-            p.drawRect(2, 3, 12, 10)
-            p.drawLine(5, 8, 11, 8)
-            p.drawLine(5, 8, 7, 6)
-            p.drawLine(5, 8, 7, 10)
-            p.drawLine(11, 8, 9, 6)
-            p.drawLine(11, 8, 9, 10)
-        elif kind == "zoom_out":
-            p.drawEllipse(3, 3, 8, 8)
-            p.drawLine(10, 10, 14, 14)
-            p.drawLine(5, 7, 9, 7)
-        elif kind == "zoom_100":
-            p.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
-            p.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, "1:1")
-        elif kind == "zoom_in":
-            p.drawEllipse(3, 3, 8, 8)
-            p.drawLine(10, 10, 14, 14)
-            p.drawLine(7, 5, 7, 9)
-            p.drawLine(5, 7, 9, 7)
-
-        p.end()
-        return QIcon(QPixmap.fromImage(pm))

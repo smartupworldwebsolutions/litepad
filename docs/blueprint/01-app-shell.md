@@ -49,3 +49,6 @@ Entry: `if __name__ == "__main__"` creates `QApplication`, shows window.
 - 2026-12-01: DEFAULT_HOTKEYS now follow Sublime defaults (chords supported); CHANGED_DEFAULTS migrates old saved keys; SingleStrokeKeyEdit records 2-step chords.
 
 - 2026-12-01 (checked against code): preview tabs. Sidebar emits file_previewed (single click) vs file_opened (double click). LitePadApp.preview_path/lock_preview/_preview hold the one temporary container; on_mod_changed locks it; open_path locks it; close_tab clears it.
+
+## Image menus hook (2026-12-03)
+`setup_menus` ends by creating `self.image_menus = ImageMenus(self, edit_menu, view_menu)` and calling `install()`. `analyze_current_tab` calls `self.image_menus.update()` first, so Image/Layer/Select/Filter menus show only on image tabs and the text-only Edit/View items hide there. Details: blueprint 07.

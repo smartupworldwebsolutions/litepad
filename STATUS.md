@@ -1,6 +1,6 @@
 # LitePad — Project Status
 
-Last updated: 2026-12-01 (full audit: drag and drop, HTML colours, file safety, find/replace, image editor)
+Last updated: 2026-12-03 (image editor: Photoshop-style menus + tool column)
 
 ## What exists (working per code; GUI runs only on owner's PC. Minimap and sidebar logic were also tested headless on 2026-11-28)
 - ~7,200 lines of Python in 16 files. PyQt6 + QScintilla editor.
@@ -19,6 +19,7 @@ Last updated: 2026-12-01 (full audit: drag and drop, HTML colours, file safety, 
 - Minimap: large-file guard, `clear_errors()`, empty-text clearing, no scan restarts on cursor/scroll in manual mode, zero-size/hidden painter guard (details: blueprint 06).
 
 ## Not done yet
+- Image editor step 3 (not started): Layers panel with icon buttons (replace text buttons Dup/Del/Up/Down), Mode menu, Hue/Saturation, Levels/Curves, Duplicate image, arbitrary rotation.
 - Packaged app not yet launched by the owner on a clean PC (the cloud smoke test passed: the exe stays running 10 s).
 - `LICENSE` not added yet (waiting for the owner's licence decision: PyQt6/QScintilla are GPL v3 unless a Riverbank commercial licence is bought). Version constant (`__version__` = 1.0.0, shown in title bar, status bar and Help > About) and `README.md` exist. App icons: `icon.ico` multi-size 16-256 px, `icon.png` 256 px; check they are wired into the build.
 - MSIX packaging and Microsoft Store submission not done. PyInstaller `--onedir` builds are made on the owner's PC (outputs git-ignored); not verified by the AI.
@@ -54,6 +55,7 @@ Last updated: 2026-12-01 (full audit: drag and drop, HTML colours, file safety, 
 4. MSIX package + WACK test + Partner Center submission.
 
 ## Changelog (newest first, one line each)
+- 2026-12-03: Image editor redesign step 1+2. New top menus on image tabs (Image: Adjustments, Image Size, Canvas Size, Rotation, Crop, Trim; Layer; Select; Filter), new `image_menus.py`. Old two icon rows replaced by a Photoshop-style left tool column (`image_toolbox.py`: vector icons, fly-out groups, fg/bg swatch, Hand + Zoom tools) and one options bar. New: Canvas Size, Trim, Auto Tone, Auto Contrast. 106 tests pass. Checked in headless render only; owner must look at it on a real screen.
 - 2026-12-01: Version bumped 1.0.1 -> 1.1.0 (package 1.1.0.0) for the next Store build; cloud build triggered via workflow_dispatch.
 - 2026-12-01: Removed QScintilla brace-matching box (it boxed the < and > of tags). Own matcher: ()[]{} get a thin underline (BRACKET_INDICATOR 11 in update_highlights); < > never matched; Ctrl+M only jumps for ()[]{}. Headless render only.
 - 2026-12-01: Indent guides dimmed (setLexer reset STYLE_INDENTGUIDE 37 to white; now set in style_gutter). Standalone .js: function/var/let/const/class now italic cyan like Sublime. KNOWN GAP: JS inside .php/.html still uses one JS keyword set (QScintilla HTML lexer), so those words stay pink; function names are not green and params not orange (needs semantic tokenizer). Headless render only.

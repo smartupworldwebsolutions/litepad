@@ -41,6 +41,7 @@ import tag_match
 from git_gutter import compute_git_diff_markers
 from project_search import ProjectSearchPanel
 from image_editor import ImageEditorContainer, is_image_file
+from image_menus import ImageMenus
 
 __version__ = "1.1.0"
 
@@ -2046,6 +2047,10 @@ class LitePadApp(QMainWindow):
         act_about.triggered.connect(self.show_about_dialog)
         help_menu.addAction(act_about)
 
+        # Photoshop-style Image / Layer / Select / Filter menus (visible on image tabs only)
+        self.image_menus = ImageMenus(self, edit_menu, view_menu)
+        self.image_menus.install()
+
     def show_about_dialog(self):
         QMessageBox.about(
             self,
@@ -2576,6 +2581,9 @@ class LitePadApp(QMainWindow):
 
     def analyze_current_tab(self):
         c = self.current_container()
+        im = getattr(self, "image_menus", None)
+        if im is not None:
+            im.update()
         if not isinstance(c, EditorTabContainer):
             self._reset_container_error_state(c)
             self.error_btn.setVisible(False)
